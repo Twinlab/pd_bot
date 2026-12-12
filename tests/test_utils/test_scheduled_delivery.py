@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from freezegun import freeze_time
 
+from utils import json_state
 from utils.scheduled_delivery import ScheduledDelivery
 
 
@@ -164,17 +165,17 @@ async def test_failed_save_after_send_reloads_disk_before_retry(tmp_path, monkey
     delivery = ScheduledDelivery(tmp_path / "state.json")
     channel = Channel()
     prepare = AsyncMock(return_value=[{"content": "target"}])
-    original_write = delivery._write
+    original_write = json_state.write_atomic
     fail_next = False
 
-    def write(journal):
+    def write(path, journal, *, indent):
         nonlocal fail_next
         if fail_next:
             fail_next = False
             raise OSError("disk full")
-        original_write(journal)
+        original_write(path, journal, indent=indent)
 
-    monkeypatch.setattr(delivery, "_write", write)
+    monkeypatch.setattr(json_state, "write_atomic", write)
 
     async def send_once(part):
         nonlocal fail_next
@@ -225,7 +226,7 @@ async def test_due_period_is_scheduled_only_until_confirmed(tmp_path):
     key = "daily:2026-12-31"
     assert await journal.pending_keys("daily:", due_key=key) == [key]
 
-    with patch.object(journal, "_write", wraps=journal._write) as write:
+    with patch.object(json_state, "write_atomic", wraps=json_state.write_atomic) as write:
         await journal.deliver(
             key,
             channel=Channel(),

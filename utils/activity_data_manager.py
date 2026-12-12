@@ -8,7 +8,6 @@ from tortoise import Tortoise
 from tortoise.expressions import F
 
 from .models import DailyActivity, MonthlyActivity
-from .time_utils import moscow_today
 
 logger = logging.getLogger("bot.utils.activity_data_manager")
 
@@ -19,27 +18,6 @@ class ActivityDataManager:
     def __init__(self) -> None:
         """Инициализирует менеджер данных активности."""
         logger.info("Инициализация ActivityDataManager (Tortoise ORM)")
-
-    async def update_activity(
-        self,
-        user_id: int,
-        game_name: str,
-        elapsed_seconds: int,
-        *,
-        target_date: date | None = None,
-    ) -> None:
-        """Атомарно прибавляет игровое время к дневной статистике пользователя.
-
-        Args:
-            user_id: ID пользователя Discord.
-            game_name: Название игры.
-            elapsed_seconds: Количество секунд, проведенных в игре.
-            target_date: Дата, к которой относится интервал. По умолчанию текущая.
-        """
-        if elapsed_seconds > 0:
-            await self.add_game_intervals(
-                {(user_id, game_name, target_date or moscow_today()): elapsed_seconds}
-            )
 
     async def add_game_intervals(self, intervals: dict[tuple[int, str, date], int]) -> None:
         """Одним запросом прибавляет завершённые игровые интервалы из очереди."""

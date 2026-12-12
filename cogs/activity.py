@@ -14,7 +14,6 @@ from config import get_settings
 from utils.activity.helpers import is_application
 from utils.activity.pending import flush_pending
 from utils.activity.reports import (
-    MONTH_NAMES_RU,
     run_automatic_daily_report,
     run_automatic_monthly_report,
     send_daily_report,
@@ -25,6 +24,7 @@ from utils.activity_data_manager import ActivityDataManager
 from utils.error_handler import command_error_handler, safe_send, safe_send_error
 from utils.scheduled_delivery import ScheduledDelivery
 from utils.time_utils import (
+    MONTH_NAMES_RU,
     MOSCOW_TZ,
     moscow_today,
     session_checkpoint,

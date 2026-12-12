@@ -1,67 +1,32 @@
 """Серверные и личные итоги по сообщениям, голосу, играм и реакциям."""
 
 from dataclasses import dataclass, field
-from typing import Literal
 
-from utils.time_utils import MOSCOW_TZ
+from utils import time_utils
 from utils.top_reactions_data_manager import TopReactionsDataManager
 from utils.user_stats_data_manager import UserTotals
-from utils.wrapped.titles import assign_titles
 from utils.wrapped_data_manager import MonthlySnapshot, WrappedDataManager
 
-WrappedScope = Literal["monthly", "yearly"]
+from .monthly import (
+    NamedValue,
+    Nomination,
+    ServerWrapped,
+    WrappedScope,
+    build_period_wrapped,
+    previous_snapshot,
+)
+from .titles import assign_titles
 
-MONTH_NAMES_RU = {
-    1: "Январь",
-    2: "Февраль",
-    3: "Март",
-    4: "Апрель",
-    5: "Май",
-    6: "Июнь",
-    7: "Июль",
-    8: "Август",
-    9: "Сентябрь",
-    10: "Октябрь",
-    11: "Ноябрь",
-    12: "Декабрь",
-}
-
-
-@dataclass(frozen=True, slots=True)
-class NamedValue:
-    """Пара «пользователь → число» для топов."""
-
-    user_id: int
-    value: int
-
-
-@dataclass(frozen=True, slots=True)
-class Nomination:
-    """Одна номинация wrapped."""
-
-    emoji: str
-    title: str
-    user_id: int | None
-    detail: str
-
-
-@dataclass(slots=True)
-class ServerWrapped:
-    """Серверная сводка за период."""
-
-    period_label: str
-    scope: WrappedScope
-    total_messages: int
-    total_voice_seconds: int
-    total_game_seconds: int
-    active_users: int
-    top_messages: list[NamedValue] = field(default_factory=list)
-    top_voice: list[NamedValue] = field(default_factory=list)
-    top_games: list[tuple[str, int]] = field(default_factory=list)
-    nominations: list[Nomination] = field(default_factory=list)
-    footnote: str | None = None
-    previous: dict[str, int] = field(default_factory=dict)
-    message_url: str | None = None
+__all__ = [
+    "NamedValue",
+    "Nomination",
+    "PersonalWrapped",
+    "ServerWrapped",
+    "WrappedScope",
+    "build_personal_cards",
+    "build_personal_wrapped",
+    "build_server_wrapped",
+]
 
 
 @dataclass(slots=True)
@@ -86,12 +51,6 @@ class PersonalWrapped:
     title: str | None = None
 
 
-def _period_label(scope: WrappedScope, year: int, month: int | None) -> str:
-    if scope == "monthly" and month is not None:
-        return f"{MONTH_NAMES_RU.get(month, month)} {year}"
-    return f"{year} год"
-
-
 async def build_server_wrapped(
     *,
     scope: WrappedScope,
@@ -107,8 +66,6 @@ async def build_server_wrapped(
     guild_id: int | None = None,
 ) -> ServerWrapped:
     """Строит серверную wrapped-сводку за период."""
-    from utils.wrapped.monthly import build_period_wrapped
-
     if scope == "monthly" and month is None:
         raise ValueError("Для месячного wrapped нужен номер месяца")
     return await build_period_wrapped(
@@ -169,10 +126,7 @@ async def build_personal_cards(
         footnote: Подпись об источнике статистики.
         data_since: Дата начала сбора данных для сравнения с прошлым годом.
     """
-    from utils.time_utils import moscow_today
-    from utils.wrapped.monthly import previous_snapshot
-
-    if year > moscow_today().year:
+    if year > time_utils.moscow_today().year:
         raise ValueError("Нельзя построить wrapped за будущий год")
     manager = WrappedDataManager()
     if snapshot is None:
@@ -187,7 +141,7 @@ async def build_personal_cards(
         return {}
 
     entries = await reactions_mgr.get_top_authors(
-        "year", 100000, year=year, timezone=MOSCOW_TZ, strict=True
+        "year", 100000, year=year, timezone=time_utils.MOSCOW_TZ, strict=True
     )
     reactions = {e.author_id: e.total_reactions for e in entries}
     available, old = await previous_snapshot(manager, snapshot, year, None, data_since)
@@ -202,7 +156,7 @@ async def build_personal_cards(
         top_games = sorted(games.items(), key=lambda item: (-item[1], item[0]))[:5]
         return PersonalWrapped(
             user_id=uid,
-            period_label=_period_label("yearly", year, None),
+            period_label=f"{year} год",
             messages=totals.messages,
             voice_seconds=totals.voice_seconds,
             game_seconds=sum(games.values()),
@@ -252,20 +206,3 @@ async def build_personal_wrapped(
         data_since=data_since,
     )
     return cards[user_id]
-
-
-def _fmt_hm(seconds: int) -> str:
-    """Короткий формат времени (например, "5ч 12м")."""
-    if seconds <= 0:
-        return "0 мин"
-    if seconds < 60:
-        return "< 1 мин"
-    hours, rem = divmod(seconds, 3600)
-    minutes = rem // 60
-    if hours > 0:
-        return (
-            f"{hours:,} ч {minutes} мин".replace(",", " ")
-            if minutes
-            else f"{hours:,} ч".replace(",", " ")
-        )
-    return f"{minutes} мин"

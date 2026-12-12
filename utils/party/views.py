@@ -84,7 +84,7 @@ class PartyView(_PartyStateView):
     def __init__(self, *, cog: PartyCog, party: Party) -> None:
         super().__init__(cog=cog, timeout=_remaining_timeout(party))
         self.party_id = party.id
-        container = cog._build_container(party)
+        container = cog.messages.container(party)
         container.add_item(_ReadyDeclineRow())
         self.add_item(container)
 
@@ -122,7 +122,7 @@ class PartyView(_PartyStateView):
             updated = await self.cog.manager.mark_ready(self.party_id, interaction.user.id)
             await self.cog._persist_locked()
         if updated is not None:
-            await self.cog._refresh_all_embeds(updated)
+            await self.cog.messages.refresh_all(updated)
             await self.cog._maybe_start_ready_check(updated)
 
     async def handle_decline(self, interaction: discord.Interaction) -> None:
@@ -134,7 +134,7 @@ class PartyView(_PartyStateView):
             updated = await self.cog.manager.mark_declined(self.party_id, interaction.user.id)
             await self.cog._persist_locked()
         if updated is not None:
-            await self.cog._refresh_all_embeds(updated)
+            await self.cog.messages.refresh_all(updated)
 
     async def on_timeout(self) -> None:
         """Отключает кнопки до обновления сообщения при закрытии сбора."""
@@ -157,7 +157,7 @@ class PartyConfirmView(_PartyStateView):
     def __init__(self, *, cog: PartyCog, party: Party) -> None:
         super().__init__(cog=cog, timeout=_remaining_timeout(party))
         self.party_id = party.id
-        container = cog._build_container(party)
+        container = cog.messages.container(party)
         container.add_item(_ConfirmRow())
         self.add_item(container)
 
@@ -392,7 +392,7 @@ class PartyPublishView(_PartyStateView):
         self._draft = draft
 
         role = next((r for r in roles if r.id == draft.role_id), None)
-        container = cog.build_party_preview_container(
+        container = cog.messages.preview_container(
             role=role,
             initiator=initiator,
             starts_at=draft.starts_at,

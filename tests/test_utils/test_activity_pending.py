@@ -67,7 +67,7 @@ async def test_one_statement_per_tracker_keeps_dates_and_message_counts(stats_db
     dec = date(2026, 12, 31)
     jan = date(2027, 1, 1)
     await stats.add_message(1, target_date=dec)
-    await games.update_activity(1, "Dota 2", 5, target_date=dec)
+    await games.add_game_intervals({(1, "Dota 2", dec): 5})
     game_rows = {(uid, "Dota 2", dec): 300 for uid in range(1, 13)}
     game_rows[1, "CS2", jan] = 15
     voice_rows = {(uid, dec): 300 for uid in range(1, 8)}

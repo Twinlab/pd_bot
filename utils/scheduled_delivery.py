@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -12,6 +11,8 @@ from typing import Any, Literal
 
 import discord
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+
+from utils import json_state
 
 logger = logging.getLogger("bot.scheduled_delivery")
 Payload = dict[str, Any]
@@ -65,17 +66,10 @@ class ScheduledDelivery:
             self._journal = journal
         return self._journal
 
-    def _write(self, journal: _Journal) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(".tmp")
-        with temporary.open("w", encoding="utf-8") as stream:
-            stream.write(journal.model_dump_json())
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, self.path)
-
     async def _save(self, journal: _Journal) -> None:
-        write = asyncio.create_task(asyncio.to_thread(self._write, journal))
+        write = asyncio.create_task(
+            asyncio.to_thread(json_state.write_atomic, self.path, journal, indent=None)
+        )
         try:
             await asyncio.shield(write)
         except asyncio.CancelledError:

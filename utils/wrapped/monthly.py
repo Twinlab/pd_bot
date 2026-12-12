@@ -2,14 +2,55 @@
 
 import logging
 from collections import defaultdict
+from dataclasses import dataclass, field
 from datetime import date
+from typing import Literal
 
-from utils.time_utils import MOSCOW_TZ, moscow_today
+from utils.time_utils import MONTH_NAMES_RU, MOSCOW_TZ, moscow_today
 from utils.top_reactions_data_manager import TopReactionsDataManager
-from utils.wrapped.builder import MONTH_NAMES_RU, NamedValue, Nomination, ServerWrapped, _fmt_hm
 from utils.wrapped_data_manager import MonthlySnapshot, WrappedDataManager
 
 logger = logging.getLogger("bot.wrapped.monthly")
+
+
+WrappedScope = Literal["monthly", "yearly"]
+
+
+@dataclass(frozen=True, slots=True)
+class NamedValue:
+    """Пара «пользователь → число» для топов."""
+
+    user_id: int
+    value: int
+
+
+@dataclass(frozen=True, slots=True)
+class Nomination:
+    """Одна номинация wrapped."""
+
+    emoji: str
+    title: str
+    user_id: int | None
+    detail: str
+
+
+@dataclass(slots=True)
+class ServerWrapped:
+    """Серверная сводка за период."""
+
+    period_label: str
+    scope: WrappedScope
+    total_messages: int
+    total_voice_seconds: int
+    total_game_seconds: int
+    active_users: int
+    top_messages: list[NamedValue] = field(default_factory=list)
+    top_voice: list[NamedValue] = field(default_factory=list)
+    top_games: list[tuple[str, int]] = field(default_factory=list)
+    nominations: list[Nomination] = field(default_factory=list)
+    footnote: str | None = None
+    previous: dict[str, int] = field(default_factory=dict)
+    message_url: str | None = None
 
 
 def _totals(snapshot: MonthlySnapshot) -> dict[str, int]:
@@ -27,6 +68,22 @@ def _plural(value: int, forms: tuple[str, str, str]) -> str:
     if 11 <= value % 100 <= 14:
         return forms[2]
     return forms[0] if value % 10 == 1 else forms[1] if 2 <= value % 10 <= 4 else forms[2]
+
+
+def _yearly_playtime(seconds: int) -> str:
+    if seconds <= 0:
+        return "0 мин"
+    if seconds < 60:
+        return "< 1 мин"
+    hours, rem = divmod(seconds, 3600)
+    minutes = rem // 60
+    if hours > 0:
+        return (
+            f"{hours:,} ч {minutes} мин".replace(",", " ")
+            if minutes
+            else f"{hours:,} ч".replace(",", " ")
+        )
+    return f"{minutes} мин"
 
 
 async def build_period_wrapped(
@@ -137,7 +194,7 @@ async def build_period_wrapped(
         minutes = sum(current.games[gamer].values()) // 60
         detail = f"{minutes:,} мин".replace(",", " ") if minutes else "< 1 мин"
         if yearly:
-            detail = _fmt_hm(sum(current.games[gamer].values()))
+            detail = _yearly_playtime(sum(current.games[gamer].values()))
         nominations.append(Nomination("🎮", "Геймер", gamer, detail))
     authors = await reactions_mgr.get_top_authors(
         "year" if yearly else "month",

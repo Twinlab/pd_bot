@@ -276,11 +276,11 @@ async def test_first_two_increments_during_archive_are_both_in_profile(stats_db,
     builder = ProfileStatsBuilder()
     if source == "games":
         manager = builder.activity_manager
-        first = manager.update_activity(42, "Dota 2", 60, target_date=day)
-        second = manager.update_activity(42, "Dota 2", 40, target_date=day)
+        first = manager.add_game_intervals({(42, "Dota 2", day): 60})
+        second = manager.add_game_intervals({(42, "Dota 2", day): 40})
     else:
         manager = builder.user_stats_manager
-        first = manager.add_voice_seconds(42, 60, target_date=day)
+        first = manager.add_voice_intervals({(42, day): 60})
         second = manager.add_message(42, target_date=day)
 
     async with asyncio.timeout(5):

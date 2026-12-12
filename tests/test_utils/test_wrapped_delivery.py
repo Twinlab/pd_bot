@@ -11,6 +11,7 @@ import pytest
 
 from config import get_settings
 from config.settings import WrappedScheduleConfig
+from utils import json_state
 from utils.wrapped.delivery import (
     HISTORY_LIMIT,
     MAX_ATTEMPTS,
@@ -194,14 +195,14 @@ async def test_uncertain_send_reconciles_history_before_retry(tmp_path, channel)
 
 async def test_receipt_write_crash_recovers_without_second_message(tmp_path, channel):
     service = coordinator(tmp_path)
-    original_write = service._write
+    original_write = json_state.write_atomic
 
-    def fail_receipt(journal):
+    def fail_receipt(path, journal):
         if any(record.status == "sent" for record in journal.deliveries.values()):
             raise OSError("disk full")
-        original_write(journal)
+        original_write(path, journal)
 
-    with patch.object(service, "_write", side_effect=fail_receipt):
+    with patch.object(json_state, "write_atomic", side_effect=fail_receipt):
         with pytest.raises(OSError):
             await deliver(service, channel)
     with_history(channel, [marker()])

@@ -24,6 +24,7 @@ def settings():
     value.party.dm_send_delay = 0
     with (
         patch("cogs.party.get_settings", return_value=value),
+        patch("utils.party.messages.get_settings", return_value=value),
         patch("utils.party.views.get_settings", return_value=value),
     ):
         yield value
@@ -46,7 +47,7 @@ def cog(settings) -> PartyCog:
     store.save = AsyncMock()
     result = PartyCog(bot, state_store=store)
     result._loaded = True
-    result._build_container = MagicMock(side_effect=lambda *a, **kw: discord.ui.Container())
+    result.messages.container = MagicMock(side_effect=lambda *a, **kw: discord.ui.Container())
     result.data_manager.is_blocked = AsyncMock(return_value=False)
     return result
 
@@ -215,12 +216,12 @@ async def test_write_failure_blocks_actions_without_success_refresh(cog: PartyCo
     """Неудачная запись не подтверждается обновлением карточки и блокирует следующие клики."""
     party = make_party(cog)
     cog._state_store.save.side_effect = OSError("disk full")
-    cog._refresh_all_embeds = AsyncMock()
+    cog.messages.refresh_all = AsyncMock()
     view = PartyView(cog=cog, party=party)
     with pytest.raises(OSError, match="disk full"):
         await view.handle_ready(interaction(200))
     assert cog._state_error
-    cog._refresh_all_embeds.assert_not_awaited()
+    cog.messages.refresh_all.assert_not_awaited()
     with pytest.raises(RuntimeError):
         await view.handle_ready(interaction(300))
     assert 300 not in party.joined_order
@@ -380,7 +381,7 @@ async def test_late_finalize_callback_does_not_write_after_unload(cog: PartyCog)
 async def test_button_mutation_waits_for_previous_save(cog: PartyCog) -> None:
     """Второй клик не меняет снимок, пока первая атомарная запись не завершилась."""
     party = make_party(cog, count=5)
-    cog._refresh_all_embeds = AsyncMock()
+    cog.messages.refresh_all = AsyncMock()
     cog._maybe_start_ready_check = AsyncMock()
     entered = asyncio.Event()
     release = asyncio.Event()

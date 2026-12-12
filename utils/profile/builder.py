@@ -12,7 +12,7 @@ from tortoise.transactions import in_transaction
 from config import get_settings
 from utils.activity_data_manager import ActivityDataManager
 from utils.profile_accounts_data_manager import ProfileAccountsDataManager
-from utils.time_utils import MOSCOW_TZ
+from utils.time_utils import MONTH_NAMES_RU, MOSCOW_TZ
 from utils.top_reactions_data_manager import (
     AuthorLeaderboardEntry,
     PeriodType,
@@ -23,21 +23,6 @@ from utils.user_stats_data_manager import UserStatsDataManager, UserTotals
 from .accounts import cached_dota_names
 
 ProfileScope = Literal["month", "year", "all"]
-
-MONTH_NAMES_RU = {
-    1: "Январь",
-    2: "Февраль",
-    3: "Март",
-    4: "Апрель",
-    5: "Май",
-    6: "Июнь",
-    7: "Июль",
-    8: "Август",
-    9: "Сентябрь",
-    10: "Октябрь",
-    11: "Ноябрь",
-    12: "Декабрь",
-}
 
 
 @dataclass(frozen=True, slots=True)

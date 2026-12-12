@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
@@ -12,6 +11,7 @@ import discord
 import yaml
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
+from utils import json_state
 from utils.ui import colors
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -92,15 +92,6 @@ class ReleaseAnnouncer:
         # Повреждённый журнал нельзя считать пустым: это повторит старые объявления.
         return _AnnouncementState.model_validate_json(data)
 
-    def _write_state(self, state: _AnnouncementState) -> None:
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary_path = self.state_path.with_suffix(".tmp")
-        with temporary_path.open("w", encoding="utf-8") as stream:
-            stream.write(state.model_dump_json(indent=2))
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary_path, self.state_path)
-
     async def publish(
         self, release: ReleaseNote, channel: discord.TextChannel, *, bot_id: int
     ) -> bool:
@@ -142,17 +133,17 @@ class ReleaseAnnouncer:
                 ):
                     if _matches_release(message, release, bot_id):
                         delivery.message_id = message.id
-                        await asyncio.to_thread(self._write_state, state)
+                        await asyncio.to_thread(json_state.write_atomic, self.state_path, state)
                         return False
             else:
                 delivery = _Delivery(channel_id=channel.id, started_at=datetime.now(UTC))
                 state.releases[release.id] = delivery
-                await asyncio.to_thread(self._write_state, state)
+                await asyncio.to_thread(json_state.write_atomic, self.state_path, state)
 
             message = await channel.send(
                 view=build_announcement_view(release),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             delivery.message_id = message.id
-            await asyncio.to_thread(self._write_state, state)
+            await asyncio.to_thread(json_state.write_atomic, self.state_path, state)
             return True

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from utils import json_state
 from utils.party.manager import Party, PartyPhase
 from utils.party.state import PartyRecord, PartySnapshot, PartyStateStore
 
@@ -220,7 +221,7 @@ async def test_failed_atomic_write_keeps_previous_snapshot(
     def fail(*args: object) -> None:
         raise OSError("simulated disk failure")
 
-    monkeypatch.setattr(f"utils.party.state.os.{failed_operation}", fail)
+    monkeypatch.setattr(f"utils.json_state.os.{failed_operation}", fail)
     with pytest.raises(OSError, match="simulated disk failure"):
         await store.save(replacement)
     assert store.path.read_bytes() == previous_bytes
@@ -234,15 +235,15 @@ async def test_cancellation_waits_for_atomic_writer_before_propagating(
     entered = asyncio.Event()
     release = threading.Event()
     loop = asyncio.get_running_loop()
-    original_write = store._write
+    original_write = json_state.write_atomic
 
-    def blocked_write(value: PartySnapshot) -> None:
+    def blocked_write(path: Path, value: PartySnapshot) -> None:
         loop.call_soon_threadsafe(entered.set)
         if not release.wait(timeout=5):
             raise TimeoutError("test did not release writer")
-        original_write(value)
+        original_write(path, value)
 
-    monkeypatch.setattr(store, "_write", blocked_write)
+    monkeypatch.setattr(json_state, "write_atomic", blocked_write)
     job = asyncio.create_task(store.save(snapshot))
     try:
         await asyncio.wait_for(entered.wait(), timeout=5)

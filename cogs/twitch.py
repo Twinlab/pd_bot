@@ -4,7 +4,7 @@ import asyncio
 import datetime
 import logging
 from datetime import UTC
-from typing import Any
+from typing import Any, TypedDict
 
 import discord
 from discord import app_commands
@@ -18,25 +18,16 @@ from utils.ui import image_card
 
 logger = logging.getLogger("bot.cogs.twitch")
 
-TWITCH_ICON_URL = "https://static.twitchcdn.net/assets/favicon-32-d6025c14e900565d6177.png"
+
+class _StreamState(TypedDict):
+    is_live: bool
+    last_stream_id: str | None
 
 
 def _build_stream_view(
     stream_data: dict[str, Any], username: str, accent: int
 ) -> discord.ui.LayoutView:
-    """Собирает CV2-карточку уведомления о начале стрима.
-
-    Превью идёт через ``MediaGallery``, ссылка на канал — кликабельным заголовком
-    и кнопкой «Смотреть». Раньше это был ``discord.Embed`` с author/image/fields.
-
-    Args:
-        stream_data: Данные стрима из Twitch API (title, user_name, game_name и т.д.).
-        username: Логин стримера для ссылок на ``twitch.tv``.
-        accent: Цвет акцентной полосы контейнера (int).
-
-    Returns:
-        Готовый ``LayoutView`` с карточкой стрима.
-    """
+    """Собирает карточку уведомления о начале стрима."""
     stream_url = f"https://twitch.tv/{username}"
     title = stream_data["title"] or "Стрим"
     thumbnail_url = (
@@ -60,51 +51,21 @@ def _build_stream_view(
 
 
 class TwitchCog(commands.Cog):
-    """Ког для отслеживания стримов на Twitch.
+    """Проверяет подписки Twitch и отправляет уведомления о новых трансляциях."""
 
-    Предоставляет функциональность для отслеживания Twitch-стримеров и отправки
-    уведомлений в Discord каналы при начале стрима. Включает команды для добавления,
-    удаления и просмотра списка отслеживаемых стримеров.
-
-    Attributes:
-        bot: Экземпляр бота Discord
-        data_manager: Менеджер данных для работы с БД
-        client_id: Client ID приложения Twitch
-        client_secret: Client Secret приложения Twitch
-        twitch_api: Клиент для работы с Twitch API
-        streamers_cache: Кеш информации о стримерах
-        check_interval: Интервал проверки статуса стримов в секундах
-        first_run: Флаг первого запуска проверки стримов
-    """
-
-    bot: commands.Bot
-    data_manager: TwitchDataManager
-    client_id: str
-    client_secret: str
-    twitch_api: TwitchAPI | None
-    streamers_cache: dict[str, dict[str, Any]]
-    check_interval: int
-    first_run: bool
-
-    def __init__(self, bot: commands.Bot):
-        """Инициализирует ког TwitchCog.
-
-        Args:
-            bot: Экземпляр бота discord.ext.commands.Bot.
-        """
+    def __init__(self, bot: commands.Bot) -> None:
+        """Подключает клиент Twitch, если заданы оба параметра приложения."""
         self.bot = bot
         self.data_manager = TwitchDataManager()
+        self.twitch_api: TwitchAPI | None = None
+        self.streamers_cache: dict[str, _StreamState] = {}
 
-        self.client_id = bot.settings.twitch_client_id or ""
-        self.client_secret = bot.settings.twitch_client_secret or ""
-
-        if not self.client_id.strip() or not self.client_secret.strip():
-            logger.warning(self.bot.settings.messages.errors["twitch_api_not_configured"])
-            self.twitch_api = None
+        client_id = bot.settings.twitch_client_id or ""
+        client_secret = bot.settings.twitch_client_secret or ""
+        if client_id.strip() and client_secret.strip():
+            self.twitch_api = TwitchAPI(client_id, client_secret)
         else:
-            self.twitch_api = TwitchAPI(self.client_id, self.client_secret)
-
-        self.streamers_cache: dict[str, dict[str, Any]] = {}
+            logger.warning(bot.settings.messages.errors["twitch_api_not_configured"])
 
         settings = get_settings()
         self.check_interval = settings.twitch.check_interval
@@ -172,7 +133,7 @@ class TwitchCog(commands.Cog):
                 streamer["twitch_username"]: streamer for streamer in streamers
             }
 
-            usernames = list(streamers_by_username.keys())
+            usernames = list(streamers_by_username)
             if self.twitch_api is None:
                 logger.error("Twitch API не инициализирован")
                 return
@@ -196,76 +157,64 @@ class TwitchCog(commands.Cog):
                     logger.warning(f"Стример {username} не найден в Twitch API")
                     continue
 
-                user_id = user_ids_by_username[username]
-                is_live = user_id in streams_by_user_id
-                stream_data = streams_by_user_id.get(user_id)
-                stream_id = stream_data["id"] if stream_data else None
-
-                if username not in self.streamers_cache:
-                    self.streamers_cache[username] = {
-                        "user_id": user_id,
-                        "is_live": bool(streamer_info["is_live"]),
-                        "last_stream_id": streamer_info["last_stream_id"],
-                        "stream_data": None,
-                    }
-
-                cached = self.streamers_cache[username]
-                was_live = bool(cached["is_live"])
-                previous_stream_id = cached.get("last_stream_id")
-                is_new_stream = is_live and stream_id != previous_stream_id
-
-                if is_new_stream:
-                    logger.info(
-                        f"ОБНАРУЖЕН НОВЫЙ СТРИМ: Стример {username} начал стрим: "
-                        f"{stream_data['title']}"
-                        if stream_data
-                        else f"ОБНАРУЖЕН НОВЫЙ СТРИМ: Стример {username} — нет данных о стриме"
-                    )
-
-                    channel_id = streamer_info["channel_id"]
-                    logger.info(f"Отправка уведомления о стриме {username} в канал {channel_id}")
-                    notification_sent = await self.send_stream_notification(
-                        guild.id,
-                        channel_id,
-                        username,
-                        stream_data if stream_data else {},
-                    )
-                    if not notification_sent:
-                        logger.warning(
-                            "Уведомление о стриме %s не отправлено; повторим на следующей проверке",
-                            username,
-                        )
-                        continue
-
-                    await self.data_manager.update_streamer_status(
-                        username, guild.id, True, stream_id
-                    )
-                    await self.data_manager.update_notification_time(username, guild.id, stream_id)
-                    cached["is_live"] = True
-                    cached["last_stream_id"] = stream_id
-
-                elif is_live:
-                    if not was_live:
-                        await self.data_manager.update_streamer_status(
-                            username,
-                            guild.id,
-                            True,
-                            stream_id,
-                        )
-                    cached["is_live"] = True
-
-                elif not is_live and was_live:
-                    logger.info(f"Стример {username} закончил стрим")
-                    await self.data_manager.update_streamer_status(username, guild.id, False)
-                    cached["is_live"] = False
-
-                cached["user_id"] = user_id
-                cached["stream_data"] = stream_data
+                await self._sync_stream(
+                    guild.id,
+                    username,
+                    streamer_info,
+                    streams_by_user_id.get(user_ids_by_username[username]),
+                )
 
             logger.debug("Проверка статуса стримов завершена")
 
         except Exception as e:
             logger.error(f"Ошибка при проверке статуса стримов: {e}", exc_info=True)
+
+    async def _sync_stream(
+        self,
+        guild_id: int,
+        username: str,
+        subscription: dict[str, Any],
+        stream: dict[str, Any] | None,
+    ) -> None:
+        if username not in self.streamers_cache:
+            self.streamers_cache[username] = {
+                "is_live": bool(subscription["is_live"]),
+                "last_stream_id": subscription["last_stream_id"],
+            }
+        cached = self.streamers_cache[username]
+        if stream is None:
+            if cached["is_live"]:
+                logger.info(f"Стример {username} закончил стрим")
+                await self.data_manager.update_streamer_status(username, guild_id, False)
+                cached["is_live"] = False
+            return
+
+        stream_id = stream["id"]
+        if stream_id == cached["last_stream_id"]:
+            # После краткого пропадания того же эфира повторно не уведомляем.
+            if not cached["is_live"]:
+                await self.data_manager.update_streamer_status(username, guild_id, True, stream_id)
+            cached["is_live"] = True
+            return
+
+        logger.info(f"ОБНАРУЖЕН НОВЫЙ СТРИМ: Стример {username} начал стрим: {stream['title']}")
+        channel_id = subscription["channel_id"]
+        logger.info(f"Отправка уведомления о стриме {username} в канал {channel_id}")
+        if await self.send_stream_notification(guild_id, channel_id, username, stream):
+            await self._record_notification(username, guild_id, stream_id, cached)
+        else:
+            logger.warning(
+                "Уведомление о стриме %s не отправлено; повторим на следующей проверке",
+                username,
+            )
+
+    async def _record_notification(
+        self, username: str, guild_id: int, stream_id: str, cached: _StreamState
+    ) -> None:
+        await self.data_manager.update_streamer_status(username, guild_id, True, stream_id)
+        await self.data_manager.update_notification_time(username, guild_id, stream_id)
+        cached["is_live"] = True
+        cached["last_stream_id"] = stream_id
 
     @check_streams.before_loop
     async def before_check_streams(self) -> None:
@@ -466,70 +415,39 @@ class TwitchCog(commands.Cog):
         )
 
         if success:
-            self.streamers_cache[user["login"].lower()] = {
-                "user_id": user["id"],
-                "is_live": False,
-                "stream_data": None,
-            }
-
+            username = user["login"].lower()
+            self.streamers_cache[username] = {"is_live": False, "last_stream_id": None}
             is_live, stream_data = await self.twitch_api.is_user_live(user["id"])
+            details = ""
             if is_live and stream_data is not None:
-                stream_data_cache = self.streamers_cache[user["login"].lower()]
-                stream_data_cache["stream_data"] = stream_data
-
+                cached = self.streamers_cache[username]
                 logger.info(f"Стример {user['login']} уже в сети, отправляем уведомление")
-                notification_sent = await self.send_stream_notification(
-                    interaction.guild_id,
-                    channel_id,
-                    user["login"],
-                    stream_data,
+                sent = await self.send_stream_notification(
+                    interaction.guild_id, channel_id, user["login"], stream_data
                 )
-
-                if notification_sent:
-                    await self.data_manager.update_streamer_status(
-                        user["login"].lower(),
-                        interaction.guild_id,
-                        True,
-                        stream_data["id"],
+                if sent:
+                    await self._record_notification(
+                        username, interaction.guild_id, stream_data["id"], cached
                     )
-                    await self.data_manager.update_notification_time(
-                        user["login"].lower(), interaction.guild_id, stream_data["id"]
-                    )
-                    stream_data_cache["is_live"] = True
-                    stream_data_cache["last_stream_id"] = stream_data["id"]
-
-                mention = (
-                    notification_channel.mention
-                    if isinstance(notification_channel, discord.TextChannel)
-                    else str(notification_channel)
-                )
                 delivery_status = (
                     "Уведомление отправлено в канал."
-                    if notification_sent
+                    if sent
                     else "Уведомление пока не отправлено; бот повторит попытку при проверке."
                 )
-                await interaction.response.send_message(
-                    (
-                        f"Стример **{user['display_name']}** добавлен для отслеживания в канале "
-                        f"{mention}.\n"
-                        f"Стример сейчас в сети! Стрим: **{stream_data['title']}**\n"
-                        f"{delivery_status}"
-                    ),
-                    ephemeral=True,
+                details = (
+                    f"\nСтример сейчас в сети! Стрим: **{stream_data['title']}**\n{delivery_status}"
                 )
-            else:
-                mention = (
-                    notification_channel.mention
-                    if isinstance(notification_channel, discord.TextChannel)
-                    else str(notification_channel)
-                )
-                await interaction.response.send_message(
-                    (
-                        f"Стример **{user['display_name']}** добавлен для отслеживания в канале "
-                        f"{mention}."
-                    ),
-                    ephemeral=True,
-                )
+
+            mention = (
+                notification_channel.mention
+                if isinstance(notification_channel, discord.TextChannel)
+                else str(notification_channel)
+            )
+            await interaction.response.send_message(
+                f"Стример **{user['display_name']}** добавлен для отслеживания в канале "
+                f"{mention}.{details}",
+                ephemeral=True,
+            )
 
             if interaction.guild is not None:
                 logger.info(

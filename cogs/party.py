@@ -6,7 +6,6 @@
 
 import asyncio
 import logging
-from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from weakref import WeakSet
 
@@ -17,22 +16,17 @@ from discord.ext import commands
 from config import get_settings
 from utils.error_handler import command_error_handler, new_incident_id, safe_send, safe_send_error
 from utils.party.data_manager import PartyDataManager
-from utils.party.embeds import build_party_container, party_card_view
 from utils.party.manager import Party, PartyManager, PartyPhase
+from utils.party.messages import PartyMessages, build_final_notice, build_placeholder
 from utils.party.state import PartyRecord, PartySnapshot, PartyStateStore
-from utils.party.views import (
-    PartyConfirmView,
-    PartySetupModal,
-    PartyView,
-)
+from utils.party.views import PartySetupModal, PartyView
 from utils.role_reaction_data_manager import RoleReactionDataManager
-from utils.ui import colors
 
 logger = logging.getLogger("bot.cogs.party")
 
 
 class PartyCog(commands.Cog):
-    """Сбор пати: команды + кнопки в DM + таймеры финализации."""
+    """Команды сборов, восстановление состояния и управление таймерами."""
 
     bot: commands.Bot
     manager: PartyManager
@@ -44,6 +38,7 @@ class PartyCog(commands.Cog):
 
     def __init__(self, bot: commands.Bot, *, state_store: PartyStateStore | None = None) -> None:
         self.bot = bot
+        self.messages = PartyMessages(self)
         self.manager = PartyManager()
         self.data_manager = PartyDataManager()
         self.role_reaction_manager = RoleReactionDataManager()
@@ -158,31 +153,13 @@ class PartyCog(commands.Cog):
             missing_public = False
             public_accessible = True
             try:
-                channel = self.bot.get_channel(party.channel_id)
-                if channel is None:
-                    channel = await self.bot.fetch_channel(party.channel_id)
-                if not isinstance(
-                    channel, (discord.TextChannel, discord.Thread, discord.VoiceChannel)
-                ):
+                if await self.messages.fetch_public(party) is None:
                     raise ValueError("Сохранённый канал сбора недоступен")
-                await channel.fetch_message(party.public_message_id)
             except discord.NotFound:
                 missing_public = True
             except discord.HTTPException:
                 public_accessible = False
-            restored: dict[int, discord.Message] = {}
-            missing: list[int] = []
-            for user_id, (channel_id, message_id) in tuple(party.dm_message_ids.items()):
-                try:
-                    user = self.bot.get_user(user_id) or await self.bot.fetch_user(user_id)
-                    dm = await user.create_dm()
-                    if dm.id != channel_id:
-                        raise ValueError("Сохранённое приглашение не принадлежит участнику")
-                    restored[user_id] = await dm.fetch_message(message_id)
-                except discord.NotFound:
-                    missing.append(user_id)
-                except discord.HTTPException as error:
-                    logger.warning("Не удалось восстановить DM сбора %s: %s", party.id, error)
+            restored, missing = await self.messages.restore_invitations(party)
             async with self._state_lock:
                 party.dm_messages.update(restored)
                 for user_id in missing:
@@ -199,8 +176,8 @@ class PartyCog(commands.Cog):
                 return party.id not in self._closing
             if not public_accessible or not party.dm_message_ids.keys() <= party.dm_messages.keys():
                 return False
-            public_ok = await self._refresh_public_embed(party)
-            dm_ok = await self._refresh_dm_embeds(party)
+            public_ok = await self.messages.refresh_public(party)
+            dm_ok = await self.messages.refresh_dms(party)
             if public_ok is False or dm_ok is False:
                 return False
             if party.id not in self._timers:
@@ -249,107 +226,6 @@ class PartyCog(commands.Cog):
                 await self._persist_locked()
         logger.info(f"Ког {self.__class__.__name__} выгружен.")
 
-    def _member_resolver(
-        self, guild: discord.Guild | None
-    ) -> Callable[[int], discord.Member | discord.User | None]:
-        """Создаёт resolver `user_id -> Member | User | None` для embed-builder."""
-
-        def resolve(user_id: int) -> discord.Member | discord.User | None:
-            if guild is not None:
-                member = guild.get_member(user_id)
-                if member is not None:
-                    return member
-            return self.bot.get_user(user_id)
-
-        return resolve
-
-    def _build_container(
-        self, party: Party, *, finalized: bool | None = None
-    ) -> discord.ui.Container:
-        """Готовит CV2-контейнер для конкретного состояния пати."""
-        settings = get_settings()
-        guild = self.bot.get_guild(party.guild_id)
-        role = guild.get_role(party.role_id) if guild else None
-        initiator = self._member_resolver(guild)(party.initiator_id)
-        jump_url = (
-            f"https://discord.com/channels/{party.guild_id}/{party.channel_id}"
-            f"/{party.public_message_id}"
-        )
-        return build_party_container(
-            party,
-            role_name=role.name if role else f"роль #{party.role_id}",
-            initiator=initiator,
-            member_resolver=self._member_resolver(guild),
-            initiator_emoji=settings.party.initiator_emoji,
-            finalized=party.finalized if finalized is None else finalized,
-            jump_url=jump_url,
-        )
-
-    def _card_view(self, party: Party, *, finalized: bool | None = None) -> discord.ui.LayoutView:
-        """Неинтерактивная карточка сбора (публичное сообщение, финал в DM)."""
-        return party_card_view(self._build_container(party, finalized=finalized))
-
-    async def _refresh_public_embed(self, party: Party) -> bool:
-        """Перерисовывает публичную карточку; поглощает Discord-ошибки."""
-        guild = self.bot.get_guild(party.guild_id)
-        channel = self.bot.get_channel(party.channel_id) if guild else None
-        try:
-            if channel is None:
-                channel = await self.bot.fetch_channel(party.channel_id)
-            if not isinstance(channel, (discord.TextChannel, discord.Thread, discord.VoiceChannel)):
-                return False
-            message = await channel.fetch_message(party.public_message_id)
-        except discord.NotFound:
-            return True
-        except discord.HTTPException as e:
-            logger.warning(f"fetch_message {party.public_message_id} упал: {e}")
-            return False
-
-        try:
-            was_finalized = party.finalized
-            await message.edit(view=self._card_view(party))
-            if not was_finalized and party.finalized:
-                await message.edit(view=self._card_view(party, finalized=True))
-        except discord.NotFound:
-            return True
-        except discord.HTTPException as e:
-            logger.warning(f"Не удалось обновить публичную карточку пати {party.id}: {e}")
-            return False
-        return True
-
-    async def _refresh_dm_embeds(self, party: Party) -> bool:
-        """Перерисовывает карточку во всех DM с корректным для фазы/юзера view."""
-        if not party.dm_messages:
-            return True
-
-        async def edit_one(uid: int, msg: discord.Message) -> bool:
-            try:
-                was_finalized = party.finalized
-                await msg.edit(view=self._dm_view_for(party, uid))
-                # Более медленное обновление не должно вернуть кнопки после финального.
-                if not was_finalized and party.finalized:
-                    await msg.edit(view=self._card_view(party, finalized=True))
-            except discord.NotFound:
-                return True
-            except discord.HTTPException as e:
-                logger.warning(f"DM edit для юзера {uid} упал: {e}")
-                return False
-            return True
-
-        results = await asyncio.gather(
-            *(edit_one(uid, msg) for uid, msg in party.dm_messages.items()),
-            return_exceptions=True,
-        )
-        return all(result is True for result in results)
-
-    async def _refresh_all_embeds(self, party: Party) -> None:
-        """Обновляет публичную карточку + все DM синхронно."""
-        await asyncio.gather(
-            self._refresh_public_embed(party),
-            self._refresh_dm_embeds(party),
-            return_exceptions=True,
-        )
-
     async def _send_dms(
         self,
         party: Party,
@@ -368,33 +244,32 @@ class PartyCog(commands.Cog):
             if task is not None:
                 self._broadcast_tasks.discard(task)
 
+    def _can_invite(self, party: Party) -> bool:
+        return (
+            not self._stopping
+            and not self._state_error
+            and not party.finalized
+            and datetime.now(UTC) < party.deadline
+        )
+
     async def _send_dms_impl(
         self,
         party: Party,
         role: discord.Role,
         initiator: discord.Member,
     ) -> int:
-        """Рассылает DM с embed + кнопками. Возвращает число доставленных писем."""
+        """Отправляет приглашения и сохраняет ID каждого доставленного сообщения."""
         settings = get_settings()
         delivered = 0
         for member in role.members:
-            if (
-                self._stopping
-                or self._state_error
-                or party.finalized
-                or datetime.now(UTC) >= party.deadline
-            ):
+            if not self._can_invite(party):
                 break
             if member.bot or member.id == initiator.id:
                 continue
             if await self.data_manager.is_blocked(member.id):
                 continue
-            if (
-                self._stopping
-                or self._state_error
-                or party.finalized
-                or datetime.now(UTC) >= party.deadline
-            ):
+            # Пока проверялась блокировка, срок сбора мог истечь.
+            if not self._can_invite(party):
                 break
             try:
                 view = PartyView(cog=self, party=party)
@@ -409,7 +284,7 @@ class PartyCog(commands.Cog):
                 delivered += 1
                 # Финализация могла пройти, пока Discord отправлял это сообщение.
                 if party.finalized:
-                    await msg.edit(view=self._card_view(party, finalized=True))
+                    await msg.edit(view=self.messages.card_view(party, finalized=True))
                     break
             except discord.Forbidden:
                 logger.info(f"Юзер {member.id} закрыл DM — пропускаем")
@@ -417,56 +292,6 @@ class PartyCog(commands.Cog):
                 logger.warning(f"Ошибка отправки DM юзеру {member.id}: {e}")
             await asyncio.sleep(settings.party.dm_send_delay)
         return delivered
-
-    async def _disable_dm_buttons(self, party: Party) -> bool:
-        """Снимает кнопки во всех DM, заменяя на серую карточку-финал."""
-        if not party.dm_messages:
-            return True
-
-        async def disable_one(uid: int, msg: discord.Message) -> bool:
-            try:
-                await msg.edit(view=self._card_view(party, finalized=True))
-            except discord.NotFound:
-                return True
-            except discord.HTTPException as e:
-                logger.warning(f"Не удалось снять кнопки в DM юзера {uid}: {e}")
-                return False
-            return True
-
-        results = await asyncio.gather(
-            *(disable_one(uid, msg) for uid, msg in party.dm_messages.items()),
-            return_exceptions=True,
-        )
-        return all(result is True for result in results)
-
-    def _dm_view_for(self, party: Party, user_id: int) -> discord.ui.LayoutView:
-        """Подбирает DM-view под фазу/роль юзера.
-
-        В чеке: подтвердившим — карточка без кнопок, ожидающим подтверждения —
-        «Подтверждаю», остальным (резерв) — обычные «Готов» / «Не готов».
-        """
-        if party.finalized:
-            return self._card_view(party, finalized=True)
-        if party.phase is PartyPhase.READY_CHECK:
-            if user_id in party.confirmed:
-                return self._card_view(party)
-            if party.is_candidate(user_id):
-                return PartyConfirmView(cog=self, party=party)
-        return PartyView(cog=self, party=party)
-
-    async def _sync_check_views(self, party: Party) -> None:
-        """Перерисовывает все DM с корректным для каждого юзера view (фаза чека)."""
-        await self._refresh_dm_embeds(party)
-
-    async def _nudge_user(self, party: Party, user_id: int, text: str) -> None:
-        """Шлёт в DM отдельным сообщением пинг юзеру с просьбой подтвердиться."""
-        msg = party.dm_messages.get(user_id)
-        if msg is None:
-            return
-        try:
-            await msg.channel.send(f"<@{user_id}> {text}")
-        except (discord.Forbidden, discord.HTTPException) as e:
-            logger.info(f"Не удалось пнуть юзера {user_id} в чеке: {e}")
 
     async def _maybe_start_ready_check(self, party: Party) -> None:
         """Запускает чек готовности, когда основа набралась (если включён)."""
@@ -486,25 +311,24 @@ class PartyCog(commands.Cog):
         if started is None:
             return
 
-        await self._sync_check_views(started)
-        await self._refresh_public_embed(started)
+        await self.messages.refresh_check(started)
         request = settings.party.confirm_request_message
         await asyncio.gather(
-            *(self._nudge_user(started, uid, request) for uid in started.pending_confirm),
+            *(self.messages.nudge_user(started, uid, request) for uid in started.pending_confirm),
             return_exceptions=True,
         )
         self._start_check_loop(started)
         logger.info(f"Пати {party.id}: основа набрана, запущен чек готовности")
 
     def _start_check_loop(self, party: Party) -> None:
-        """Создаёт фоновый sweep-таск опроса дедлайнов подтверждения."""
+        """Запускает одну проверку сроков подтверждения на сбор."""
         if party.id in self._check_timers:
             return
         task = asyncio.create_task(self._ready_check_loop(party), name=f"party-check-{party.id}")
         self._check_timers[party.id] = task
 
     async def _ready_check_loop(self, party: Party) -> None:
-        """Опрашивает дедлайны подтверждения, поднимает начинку, закрывает сбор."""
+        """Проверяет сроки подтверждения и переводит игроков из резерва в основу."""
         settings = get_settings()
         poll = settings.party.ready_check_poll_seconds
         window = timedelta(seconds=settings.party.confirm_window_seconds)
@@ -529,9 +353,8 @@ class PartyCog(commands.Cog):
                 if tick.changed:
                     nudge = settings.party.confirm_nudge_message
                     for uid in tick.promoted:
-                        await self._nudge_user(party, uid, nudge)
-                    await self._sync_check_views(party)
-                    await self._refresh_public_embed(party)
+                        await self.messages.nudge_user(party, uid, nudge)
+                    await self.messages.refresh_check(party)
         except asyncio.CancelledError:
             return
         except Exception:
@@ -539,8 +362,7 @@ class PartyCog(commands.Cog):
 
     async def _after_confirm(self, party: Party) -> None:
         """Реакция на нажатие «Подтверждаю»: перерисовка и финал при полном составе."""
-        await self._sync_check_views(party)
-        await self._refresh_public_embed(party)
+        await self.messages.refresh_check(party)
         if len(party.confirmed) >= party.count:
             await self._finalize(party)
 
@@ -572,30 +394,10 @@ class PartyCog(commands.Cog):
             recipients = list(party.joined_order)
             await self._persist_locked()
 
-        guild = self.bot.get_guild(party.guild_id)
-        timestamp = int(party.deadline.timestamp())
-        text = (
-            f"Скоро играем: <t:{timestamp}:t> · <t:{timestamp}:R>.\n"
-            f"https://discord.com/channels/{party.guild_id}/{party.channel_id}/{party.public_message_id}"
-        )
-
-        async def notify(user_id: int) -> None:
-            message = party.dm_messages.get(user_id)
-            target = message.channel if message else (guild.get_member(user_id) if guild else None)
-            if target is None or user_id not in party.joined_order or party.finalized:
-                return
-            try:
-                async with asyncio.timeout(10):
-                    await target.send(text, allowed_mentions=discord.AllowedMentions.none())
-            except (TimeoutError, discord.HTTPException):
-                logger.info(
-                    "Не удалось доставить напоминание сбора %s участнику %s", party.id, user_id
-                )
-
-        await asyncio.gather(*(notify(user_id) for user_id in recipients))
+        await self.messages.remind_start(party, recipients)
 
     async def _finalize(self, party: Party, *, notify: bool = True) -> None:
-        """Финализирует пати: пингует готовых, обновляет embed, чистит state."""
+        """Закрывает сбор и сохраняет его до обновления всех опубликованных карточек."""
         settings = get_settings()
         guild = self.bot.get_guild(party.guild_id)
         channel = self.bot.get_channel(party.channel_id) if guild else None
@@ -619,35 +421,7 @@ class PartyCog(commands.Cog):
         # Discord подсвечивает упоминание роли даже при отключённых уведомлениях.
         role_name = role.name if role else f"роль #{party.role_id}"
 
-        # В старых сборах с проверкой готовности уведомляем только подтвердивших участие.
-        if cancelled.ready_check_started:
-            roster = list(cancelled.confirmed)
-            ready_pings = " ".join(f"<@{uid}>" for uid in roster)
-            if not roster:
-                text = settings.party.empty_finished_message.format(
-                    role=role_name, comment=cancelled.comment, ready_pings=ready_pings
-                )
-            elif len(roster) >= cancelled.count:
-                text = settings.party.finished_message_template.format(
-                    ready_pings=ready_pings, role=role_name, comment=cancelled.comment
-                )
-            else:
-                text = settings.party.partial_finished_message.format(
-                    ready_pings=ready_pings, role=role_name, comment=cancelled.comment
-                )
-        else:
-            roster = list(cancelled.ready)
-            ready_pings = " ".join(f"<@{uid}>" for uid in roster)
-            if len(roster) >= cancelled.count:
-                text = settings.party.finished_message_template.format(
-                    ready_pings=ready_pings, role=role_name, comment=cancelled.comment
-                )
-            else:
-                # Состав не набран, но пингуем тех, кто всё же был готов.
-                text = settings.party.empty_finished_message.format(
-                    role=role_name, comment=cancelled.comment, ready_pings=ready_pings
-                )
-
+        text = build_final_notice(cancelled, role_name, settings.party)
         if send_notice and isinstance(
             channel, (discord.TextChannel, discord.Thread, discord.VoiceChannel)
         ):
@@ -662,8 +436,8 @@ class PartyCog(commands.Cog):
                 logger.warning(f"Не удалось отправить финальное сообщение пати {party.id}: {e}")
 
         closing_ids = dict(cancelled.dm_message_ids)
-        dm_ok = await self._disable_dm_buttons(cancelled)
-        public_ok = await self._refresh_public_embed(cancelled)
+        dm_ok = await self.messages.refresh_dms(cancelled, close=True)
+        public_ok = await self.messages.refresh_public(cancelled)
         async with self._state_lock:
             if self._stopping:
                 # После выгрузки старый обработчик не должен перезаписать сохранённое состояние.
@@ -680,68 +454,23 @@ class PartyCog(commands.Cog):
             else:
                 self._recovering.add(party.id)
             await self._persist_locked()
-        deadline_task = self._timers.pop(party.id, None)
-        if deadline_task is not None and deadline_task is not asyncio.current_task():
-            deadline_task.cancel()
-        check_task = self._check_timers.pop(party.id, None)
-        if check_task is not None and check_task is not asyncio.current_task():
-            check_task.cancel()
+        self._cancel_timers(party.id, skip=asyncio.current_task())
+
+    def _cancel_timers(self, party_id: str, *, skip: asyncio.Task[object] | None = None) -> None:
+        """При срабатывании таймера завершаем его без самоотмены."""
+        for timers in (self._timers, self._check_timers):
+            task = timers.pop(party_id, None)
+            if task is not None and task is not skip:
+                task.cancel()
 
     def _party_cooldown_remaining(self, user_id: int) -> int:
-        """Сколько секунд осталось до следующего разрешённого сбора (0 — можно).
-
-        Кулдаун специально привязан к ФАКТУ публикации пати (см. ``_last_party``),
-        а не к вызову ``/party``: команда лишь открывает эфемерный мастер, и
-        пользователь может открыть/закрыть его сколько угодно раз, пока ничего не
-        опубликовал. Поэтому ``@app_commands.checks.cooldown`` (кулдаун на вызов)
-        здесь не подходит — он банил бы и тех, кто просто передумал в мастере.
-        """
+        """Возвращает остаток кулдауна с момента последней публикации."""
         last = self._last_party.get(user_id)
         if last is None:
             return 0
         elapsed = (datetime.now(UTC) - last).total_seconds()
         remaining = get_settings().party.command_cooldown_seconds - elapsed
         return max(0, int(remaining))
-
-    def build_party_preview_container(
-        self,
-        *,
-        role: discord.Role | None,
-        initiator: discord.Member,
-        starts_at: datetime,
-        count: int,
-        comment: str,
-        image_url: str | None,
-    ) -> discord.ui.Container:
-        """Строит CV2-контейнер-превью сбора (как он будет выглядеть после публикации)."""
-        now = datetime.now(UTC)
-        preview_party = Party(
-            id="preview",
-            guild_id=initiator.guild.id,
-            channel_id=0,
-            public_message_id=0,
-            role_id=role.id if role else 0,
-            initiator_id=initiator.id,
-            count=count,
-            comment=comment,
-            created_at=now,
-            deadline=starts_at,
-            image_url=image_url,
-            finish_when_full=False,
-            joined_order=[initiator.id],
-        )
-        settings = get_settings()
-        container = build_party_container(
-            preview_party,
-            role_name=role.name if role else "роль",
-            initiator=initiator,
-            member_resolver=self._member_resolver(initiator.guild),
-            initiator_emoji=settings.party.initiator_emoji,
-            finalized=False,
-            jump_url=None,
-        )
-        container.add_item(discord.ui.TextDisplay("-# Так будет выглядеть сбор"))
-        return container
 
     async def _create_and_broadcast(
         self,
@@ -755,25 +484,14 @@ class PartyCog(commands.Cog):
         comment: str,
         image_url: str | None,
     ) -> Party | None:
-        """Публикует сбор в канал, рассылает DM и заводит таймер финализации.
-
-        Не зависит от ``commands.Context`` — годится и для слэш-панели, и для
-        обычной команды. Возвращает созданный :class:`Party` или ``None``,
-        если публичное сообщение отправить не удалось.
-        """
+        """Публикует сбор, запускает таймер и рассылает приглашения."""
         now = datetime.now(UTC)
         deadline = starts_at
         if deadline.tzinfo is None or deadline <= now:
             raise ValueError("Время сбора уже прошло или не содержит часовой пояс")
         self.ensure_available()
 
-        placeholder_view: discord.ui.LayoutView = discord.ui.LayoutView(timeout=None)
-        placeholder_container: discord.ui.Container = discord.ui.Container(
-            accent_colour=colors.SUCCESS
-        )
-        placeholder_container.add_item(discord.ui.TextDisplay(f"## Сбор пати: {role.name}"))
-        placeholder_container.add_item(discord.ui.TextDisplay("Готовлю сбор…"))
-        placeholder_view.add_item(placeholder_container)
+        placeholder_view = build_placeholder(role.name)
         try:
             public_message = await channel.send(view=placeholder_view)
         except discord.HTTPException as e:
@@ -801,12 +519,12 @@ class PartyCog(commands.Cog):
             self._finalize_after(party), name=f"party-finalize-{party.id}"
         )
 
-        await self._refresh_public_embed(party)
+        await self.messages.refresh_public(party)
 
         delivered = await self._send_dms(party, role, initiator)
         # Первые приглашённые могли ответить ещё до завершения рассылки.
         if not self._stopping and not party.finalized:
-            await self._refresh_all_embeds(party)
+            await self.messages.refresh_all(party)
         logger.info(
             f"Создано пати {party.id} (роль {role.id}, нужно {count}, "
             f"начало {deadline.isoformat()}): "
@@ -888,10 +606,7 @@ class PartyCog(commands.Cog):
             return
 
         party = active[-1]
-        for timers in (self._timers, self._check_timers):
-            task = timers.pop(party.id, None)
-            if task is not None:
-                task.cancel()
+        self._cancel_timers(party.id)
         await self._finalize(party, notify=False)
         await safe_send(ctx, "Сбор пати отменён.", ephemeral=True)
         logger.info(f"Пати {party.id} отменено инициатором {ctx.author.id}")
@@ -932,12 +647,7 @@ class PartyCog(commands.Cog):
     @app_commands.guild_only()
     @app_commands.checks.has_permissions(administrator=True)
     async def party_unblock(self, interaction: discord.Interaction, user: str) -> None:
-        """Снимает блокировку пользователя.
-
-        ``user`` — строковый Discord ID из автокомплита: нативный пикер
-        ``discord.User`` не поддерживает автокомплит, поэтому берём id строкой и
-        подсказываем только реально заблокированных (см. ``party_unblock_autocomplete``).
-        """
+        """Принимает строковый ID из автодополнения заблокированных пользователей."""
         try:
             user_id = int(user)
         except ValueError:

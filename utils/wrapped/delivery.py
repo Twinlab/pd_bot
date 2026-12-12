@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -17,6 +16,7 @@ import discord
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from config.settings import WrappedScheduleConfig
+from utils import json_state
 from utils.time_utils import MOSCOW_TZ
 
 logger = logging.getLogger("bot.wrapped.delivery")
@@ -221,23 +221,8 @@ class WrappedDelivery:
         self._seen_journal = True
         return journal
 
-    def _write(self, journal: _Journal) -> None:
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.state_path.with_suffix(".tmp")
-        with temporary.open("w", encoding="utf-8") as stream:
-            stream.write(journal.model_dump_json(indent=2))
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, self.state_path)
-
     async def _save(self, journal: _Journal) -> None:
-        writing = asyncio.create_task(asyncio.to_thread(self._write, journal))
-        try:
-            await asyncio.shield(writing)
-        except asyncio.CancelledError:
-            # Следующая операция под lock не должна обогнать ещё работающий os.replace.
-            await writing
-            raise
+        await json_state.save_snapshot(self.state_path, journal)
         self._seen_journal = True
 
     async def _load(self) -> _Journal:

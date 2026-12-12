@@ -633,103 +633,6 @@ def _build_cog():
         return AnimeCog(mock_bot)
 
 
-class TestParsePosts:
-    """Тесты фильтрации постов Danbooru по качеству, рейтингу и тегам."""
-
-    def _raw(self, **overrides):
-        post = {
-            "id": 1,
-            "file_ext": "jpg",
-            "file_url": "https://cdn.donmai.us/x.jpg",
-            "rating": "s",
-            "score": 100,
-            "tag_string": "1girl smile",
-            "tag_string_artist": "artist_name",
-            "tag_string_character": "char_name",
-            "source": "https://pixiv.net/x",
-        }
-        post.update(overrides)
-        return post
-
-    def test_keeps_valid_post(self):
-        cog = _build_cog()
-        settings = create_mock_settings()
-        result = cog._parse_posts([self._raw()], settings, "s", require_girl=False)
-        assert len(result) == 1
-        assert result[0].post_id == 1
-        assert result[0].artists == "artist name"
-        assert result[0].characters == "char name"
-
-    def test_preserves_sample_url_for_attachment_size_limit(self):
-        cog = _build_cog()
-        raw = self._raw(large_file_url="https://cdn.donmai.us/sample/x.jpg")
-        result = cog._parse_posts([raw], create_mock_settings(), "s", require_girl=False)
-        assert result[0].url == raw["file_url"]
-        assert result[0].fallback_url == raw["large_file_url"]
-
-    def test_drops_low_score(self):
-        cog = _build_cog()
-        settings = create_mock_settings()
-        result = cog._parse_posts([self._raw(score=5)], settings, "s", require_girl=False)
-        assert result == []
-
-    def test_drops_excluded_tag(self):
-        cog = _build_cog()
-        settings = create_mock_settings()
-        result = cog._parse_posts(
-            [self._raw(tag_string="1girl guro")], settings, "s", require_girl=False
-        )
-        assert result == []
-
-    def test_drops_non_image_ext(self):
-        cog = _build_cog()
-        settings = create_mock_settings()
-        result = cog._parse_posts([self._raw(file_ext="mp4")], settings, "s", require_girl=False)
-        assert result == []
-
-    def test_drops_rating_mismatch(self):
-        cog = _build_cog()
-        settings = create_mock_settings()
-        result = cog._parse_posts([self._raw(rating="e")], settings, "s", require_girl=False)
-        assert result == []
-
-    def test_drops_post_without_url(self):
-        cog = _build_cog()
-        settings = create_mock_settings()
-        raw = self._raw()
-        del raw["file_url"]
-        result = cog._parse_posts([raw], settings, "s", require_girl=False)
-        assert result == []
-
-    def test_require_girl_drops_post_without_base_tag(self):
-        cog = _build_cog()
-        settings = create_mock_settings()
-        result = cog._parse_posts(
-            [self._raw(tag_string="scenery no_humans")], settings, "s", require_girl=True
-        )
-        assert result == []
-
-    def test_require_girl_keeps_post_with_base_tag(self):
-        cog = _build_cog()
-        settings = create_mock_settings()
-        result = cog._parse_posts(
-            [self._raw(tag_string="1girl smile")], settings, "s", require_girl=True
-        )
-        assert len(result) == 1
-
-    def test_apply_excluded_false_keeps_post_with_excluded_tag(self):
-        cog = _build_cog()
-        settings = create_mock_settings()
-        result = cog._parse_posts(
-            [self._raw(tag_string="1boy guro")],
-            settings,
-            "s",
-            require_girl=False,
-            apply_excluded=False,
-        )
-        assert len(result) == 1
-
-
 class _FakeResp:
     status = 200
 
@@ -955,3 +858,81 @@ class TestBuildPostView:
         assert _collect_media_urls(view) == ["attachment://danbooru-7.jpg"]
         assert "Художник" not in text
         assert "general" in text
+
+
+async def test_auto_search_retries_base_tags_after_five_misses():
+    cog = _build_cog()
+    cog._cache_loaded = True
+    cog.post_cache.append(1)
+    fetch = AsyncMock(side_effect=[[make_post(1)]] * 5 + [[make_post(2)]])
+    with (
+        patch("cogs.anime.get_settings", return_value=create_mock_settings()),
+        patch.object(cog, "_fetch_danbooru_posts", fetch),
+        patch.object(cog, "_pick_rating", side_effect=["s", "g"] * 3),
+    ):
+        assert await cog.get_anime_image() == make_post(2)
+    assert [call.kwargs["use_extra"] for call in fetch.await_args_list] == [True] * 5 + [False]
+    assert [call.kwargs["rating"] for call in fetch.await_args_list] == ["s", "g"] * 3
+
+
+@pytest.mark.parametrize("status", [0, 401, 403, 429, 500, 503])
+async def test_auto_search_stops_on_error_in_second_phase(status):
+    cog = _build_cog()
+    cog._cache_loaded = True
+
+    async def fetch(*args, use_extra, **kwargs):
+        cog._last_api_status = 200 if use_extra else status
+        return []
+
+    backup = AsyncMock(return_value=None)
+    settings = create_mock_settings()
+    with (
+        patch("cogs.anime.get_settings", return_value=settings),
+        patch.object(cog, "_fetch_danbooru_posts", side_effect=fetch) as primary,
+        patch.object(cog, "_safebooru", backup),
+    ):
+        assert await cog.get_anime_image(rating="g") is None
+    assert primary.await_count == 6
+    if status == 401:
+        backup.assert_not_awaited()
+    else:
+        backup.assert_awaited_once_with(settings, "g", None)
+
+
+async def test_auto_search_latest_retry_keeps_rating_and_score():
+    cog = _build_cog()
+    settings = create_mock_settings()
+    with patch.object(cog, "_request_danbooru", side_effect=[(500, []), (200, [])]) as request:
+        assert not await cog._fetch_danbooru_posts(
+            settings, rating="g", tag="series", use_extra=True
+        )
+    assert [call.args[1] for call in request.await_args_list] == [
+        {"tags": "series order:random rating:g score:>=50", "limit": "100"},
+        {"tags": "series order:id_desc rating:g score:>=50", "limit": "100"},
+    ]
+
+
+async def test_backup_filters_posts_before_consulting_cache():
+    cog = _build_cog()
+    settings = create_mock_settings()
+    settings.anime.base_tags = ["base"]
+    cog.post_cache.append(-1)
+    session = MagicMock()
+    row = {
+        "id": 1,
+        "tags": "base",
+        "rating": "safe",
+        "score": 80,
+        "file_url": "https://safebooru.org/test.jpg",
+    }
+    response = AsyncMock()
+    response.status = 200
+    response.json.side_effect = [[row, dict(row, id=2, tags="base comic")], [dict(row, id=3)]]
+    session.get.return_value.__aenter__.return_value = response
+    with patch.object(cog, "_get_session", return_value=session):
+        assert await cog._safebooru(settings, "s", None) is None
+        session.get.assert_not_called()
+        result = await cog._safebooru(settings, "g", None)
+    assert result.post_id == -3
+    assert [call.kwargs["params"]["pid"] for call in session.get.call_args_list] == ["0", "1"]
+    assert all(call.kwargs["allow_redirects"] is False for call in session.get.call_args_list)

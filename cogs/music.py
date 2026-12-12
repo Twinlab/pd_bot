@@ -40,16 +40,22 @@ def _shorten_error(value: object, limit: int) -> str:
     return text[: limit - 1] + "…"
 
 
+async def _queue_and_start(player: MusicPlayer, item: wavelink.Playable | wavelink.Playlist) -> int:
+    """Добавляет треки, запускает очередь при простое и обновляет существующую панель."""
+    added = await player.queue.put_wait(item)
+    if not player.playing:
+        next_track = player.queue.get()
+        await player.play(next_track)
+    await refresh_now_playing(player)
+    return added
+
+
 class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
     """Управляет воспроизведением музыки через Lavalink-ноду."""
 
     def __init__(self, bot: commands.Bot) -> None:
         """Сохраняет ссылку на бота. Подключение к Lavalink происходит в :meth:`cog_load`."""
         self.bot: commands.Bot = bot
-
-    async def _publish_now_playing(self, player: MusicPlayer) -> bool:
-        """Отправляет или обновляет сообщение Components V2 "Сейчас играет"."""
-        return await refresh_now_playing(player, create=True)
 
     async def _send_status(
         self,
@@ -67,35 +73,8 @@ class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
         }.get(kind, colors.NEUTRAL)
         await ctx.send(view=status_card(title, description, accent))
 
-    async def _send_added(
-        self,
-        ctx: commands.Context,
-        track: wavelink.Playable,
-        position: int,
-        player: MusicPlayer,
-    ) -> None:
-        """Отправляет CV2-подтверждение добавления одного трека."""
-        await ctx.send(view=added_to_queue_card(track, position, player))
-
-    async def _send_added_playlist(
-        self,
-        ctx: commands.Context,
-        playlist: wavelink.Playlist,
-        added: int,
-        player: MusicPlayer,
-    ) -> None:
-        """Отправляет CV2-подтверждение добавления плейлиста."""
-        await ctx.send(view=added_playlist_card(playlist, added, player))
-
     async def cog_load(self) -> None:
-        """Запускает фоновое подключение к Lavalink-ноде.
-
-        ``setup_node`` ставит коннект в asyncio.Task и возвращает управление
-        мгновенно — поэтому если Lavalink ещё не поднят (например, его только
-        что добавили в docker-compose и нода стартует параллельно), бот не
-        зависнет на старте, а музыкальные команды просто будут ругаться
-        "нет ноды" до тех пор, пока ws-handshake не пройдёт.
-        """
+        """Запускает подключение в фоне, чтобы ожидание Lavalink не задерживало вход бота."""
         await setup_node(self.bot)
 
     async def cog_unload(self) -> None:
@@ -127,7 +106,7 @@ class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
         player = payload.player
         if not isinstance(player, MusicPlayer) or player.text_channel is None:
             return
-        await self._publish_now_playing(player)
+        await refresh_now_playing(player, create=True)
 
     @commands.Cog.listener()
     async def on_wavelink_track_end(self, payload: wavelink.TrackEndEventPayload) -> None:
@@ -299,14 +278,17 @@ class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
         player.autoplay = wavelink.AutoPlayMode.partial
         return player
 
-    def _require_same_voice(self, ctx: commands.Context) -> MusicPlayer | None:
-        """Проверяет что вызывающий находится в том же VC, что и бот."""
+    async def _require_same_voice(self, ctx: commands.Context) -> MusicPlayer | None:
+        """Возвращает плеер участнику его голосового канала или объясняет отказ."""
         player = ctx.guild.voice_client if ctx.guild else None
-        if not isinstance(player, MusicPlayer) or player.channel is None:
-            return None
-        if not isinstance(ctx.author, discord.Member) or ctx.author.voice is None:
-            return None
-        if ctx.author.voice.channel != player.channel:
+        if (
+            not isinstance(player, MusicPlayer)
+            or player.channel is None
+            or not isinstance(ctx.author, discord.Member)
+            or ctx.author.voice is None
+            or ctx.author.voice.channel != player.channel
+        ):
+            await safe_send_error(ctx, "Вы должны быть в том же голосовом канале, что и бот.")
             return None
         return player
 
@@ -319,11 +301,7 @@ class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
         """Добавляет один трек в очередь и возвращает позицию (1-based)."""
         MusicPlayer.assign_requester(track, requester)
         position = len(player.queue) + (0 if player.playing else 1)
-        await player.queue.put_wait(track)
-        if not player.playing:
-            next_track = player.queue.get()
-            await player.play(next_track)
-        await refresh_now_playing(player)
+        await _queue_and_start(player, track)
         return max(1, position)
 
     async def _enqueue_selected_track(
@@ -400,40 +378,30 @@ class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
         if isinstance(results, wavelink.Playlist):
             for track in results.tracks:
                 MusicPlayer.assign_requester(track, requester)
-            added = await player.queue.put_wait(results)
-            if not player.playing:
-                next_track = player.queue.get()
-                await player.play(next_track)
-            await refresh_now_playing(player)
-            await self._send_added_playlist(ctx, results, added, player)
+            added = await _queue_and_start(player, results)
+            await ctx.send(view=added_playlist_card(results, added, player))
             return
 
-        if is_url:
-            track = results[0]
-            position = await self._enqueue(player, track, requester)
-            await self._send_added(ctx, track, position, player)
-            return
+        if not is_url:
+            from config import get_settings
 
-        from config import get_settings
+            limit = get_settings().music.lavalink.search_limit
+            results = results[:limit]
+            if len(results) != 1:
+                view = SearchLayoutView(self, results, requester, query)
+                view.message = await ctx.send(view=view, ephemeral=True)
+                return
 
-        limit = get_settings().music.lavalink.search_limit
-        top_results = results[:limit]
-        if len(top_results) == 1:
-            track = top_results[0]
-            position = await self._enqueue(player, track, requester)
-            await self._send_added(ctx, track, position, player)
-            return
-
-        view = SearchLayoutView(self, top_results, requester, query)
-        view.message = await ctx.send(view=view, ephemeral=True)
+        track = results[0]
+        position = await self._enqueue(player, track, requester)
+        await ctx.send(view=added_to_queue_card(track, position, player))
 
     @commands.hybrid_command(name="skip", description="Пропустить текущий трек.")
     @command_error_handler
     async def skip(self, ctx: commands.Context) -> None:
         """Пропускает текущий трек (требует прав заказчика или админа)."""
-        player = self._require_same_voice(ctx)
+        player = await self._require_same_voice(ctx)
         if player is None:
-            await safe_send_error(ctx, "Вы должны быть в том же голосовом канале, что и бот.")
             return
         if player.current is None:
             await safe_send_error(ctx, "Сейчас ничего не играет.")
@@ -457,9 +425,8 @@ class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
     @command_error_handler
     async def stop(self, ctx: commands.Context) -> None:
         """Останавливает воспроизведение и отключается (только админ)."""
-        player = self._require_same_voice(ctx)
+        player = await self._require_same_voice(ctx)
         if player is None:
-            await safe_send_error(ctx, "Вы должны быть в том же голосовом канале, что и бот.")
             return
         if not isinstance(ctx.author, discord.Member) or not player.can_control(
             ctx.author, admin_only=True
@@ -482,9 +449,8 @@ class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
     @command_error_handler
     async def pause(self, ctx: commands.Context) -> None:
         """Ставит воспроизведение на паузу."""
-        player = self._require_same_voice(ctx)
+        player = await self._require_same_voice(ctx)
         if player is None:
-            await safe_send_error(ctx, "Вы должны быть в том же голосовом канале, что и бот.")
             return
         if player.current is None:
             await safe_send_error(ctx, "Сейчас ничего не играет.")
@@ -507,9 +473,8 @@ class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
     @command_error_handler
     async def resume(self, ctx: commands.Context) -> None:
         """Снимает с паузы."""
-        player = self._require_same_voice(ctx)
+        player = await self._require_same_voice(ctx)
         if player is None:
-            await safe_send_error(ctx, "Вы должны быть в том же голосовом канале, что и бот.")
             return
         if not player.paused:
             await safe_send_error(ctx, "Воспроизведение не на паузе.")
@@ -576,7 +541,7 @@ class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
             if not panel_channel.permissions_for(ctx.author).view_channel:
                 await safe_send_error(ctx, "Панель плеера находится в недоступном вам канале.")
                 return
-        refreshed = await self._publish_now_playing(player)
+        refreshed = await refresh_now_playing(player, create=True)
         if refreshed and player.now_playing_message is not None:
             await ctx.send(
                 f"[Открыть плеер]({player.now_playing_message.jump_url})", ephemeral=True
@@ -592,9 +557,8 @@ class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
     @command_error_handler
     async def remove(self, ctx: commands.Context, index: int) -> None:
         """Удаляет трек из очереди (требует прав заказчика или админа)."""
-        player = self._require_same_voice(ctx)
+        player = await self._require_same_voice(ctx)
         if player is None:
-            await safe_send_error(ctx, "Вы должны быть в том же голосовом канале, что и бот.")
             return
         if index < 1 or index > len(player.queue):
             await safe_send_error(ctx, f"Неверный номер. В очереди {len(player.queue)} трек(ов).")
@@ -625,9 +589,8 @@ class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
         Имя команды — `clearqueue`, чтобы не конфликтовать с `/clear` из admin-кога,
         который чистит сообщения в чате. Для prefix-вызовов есть короткий алиас `cq`.
         """
-        player = self._require_same_voice(ctx)
+        player = await self._require_same_voice(ctx)
         if player is None:
-            await safe_send_error(ctx, "Вы должны быть в том же голосовом канале, что и бот.")
             return
         if (
             not isinstance(ctx.author, discord.Member)
@@ -653,9 +616,8 @@ class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
     @command_error_handler
     async def loop(self, ctx: commands.Context, mode: str = "off") -> None:
         """Устанавливает режим повтора (off/track/queue)."""
-        player = self._require_same_voice(ctx)
+        player = await self._require_same_voice(ctx)
         if player is None:
-            await safe_send_error(ctx, "Вы должны быть в том же голосовом канале, что и бот.")
             return
         if not isinstance(ctx.author, discord.Member) or not player.can_control(ctx.author):
             await safe_send_error(
@@ -681,9 +643,8 @@ class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
     @command_error_handler
     async def shuffle(self, ctx: commands.Context) -> None:
         """Перемешивает оставшуюся очередь."""
-        player = self._require_same_voice(ctx)
+        player = await self._require_same_voice(ctx)
         if player is None:
-            await safe_send_error(ctx, "Вы должны быть в том же голосовом канале, что и бот.")
             return
         if not isinstance(ctx.author, discord.Member) or not player.can_control(ctx.author):
             await safe_send_error(
@@ -710,9 +671,8 @@ class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
     @command_error_handler
     async def volume(self, ctx: commands.Context, value: int) -> None:
         """Меняет громкость плеера (только админ)."""
-        player = self._require_same_voice(ctx)
+        player = await self._require_same_voice(ctx)
         if player is None:
-            await safe_send_error(ctx, "Вы должны быть в том же голосовом канале, что и бот.")
             return
         if (
             not isinstance(ctx.author, discord.Member)
@@ -736,9 +696,8 @@ class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
     @command_error_handler
     async def seek(self, ctx: commands.Context, position: str) -> None:
         """Перематывает текущий трек на указанную позицию."""
-        player = self._require_same_voice(ctx)
+        player = await self._require_same_voice(ctx)
         if player is None:
-            await safe_send_error(ctx, "Вы должны быть в том же голосовом канале, что и бот.")
             return
         if player.current is None or not player.playing:
             await safe_send_error(ctx, "Сейчас ничего не играет.")

@@ -58,17 +58,6 @@ class UserStatsDataManager:
         """Учитывает сообщение на дату его отправки по Москве."""
         await self._increment_daily([(user_id, (target_date or moscow_today()).isoformat(), 1, 0)])
 
-    async def add_voice_seconds(
-        self,
-        user_id: int,
-        seconds: int,
-        *,
-        target_date: date | None = None,
-    ) -> None:
-        """Прибавляет голосовые секунды пользователю за указанную дату."""
-        if seconds > 0:
-            await self.add_voice_intervals({(user_id, target_date or moscow_today()): seconds})
-
     async def add_voice_intervals(self, intervals: dict[tuple[int, date], int]) -> None:
         """Одним запросом прибавляет завершённые интервалы голоса из очереди."""
         await self._increment_daily(

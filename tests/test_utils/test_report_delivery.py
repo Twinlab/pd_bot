@@ -198,7 +198,7 @@ async def test_completed_periods_skip_empty_archive_but_accept_late_writes(tmp_p
         assert cog.bot.get_channel.call_count == 2
         transfer.assert_not_awaited()
 
-        await manager.update_activity(123, "Dota 2", 15, target_date=day)
+        await manager.add_game_intervals({(123, "Dota 2", day): 15})
         await run_automatic_daily_report(cog, flush=False)
         await run_automatic_daily_report(cog, flush=False)
         transfer.assert_awaited_once_with(day)

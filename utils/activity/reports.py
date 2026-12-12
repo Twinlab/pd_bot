@@ -9,7 +9,7 @@ import discord
 
 from utils.activity_data_manager import ActivityDataManager
 from utils.scheduled_delivery import ScheduledDelivery
-from utils.time_utils import MOSCOW_TZ
+from utils.time_utils import MONTH_NAMES_RU, MOSCOW_TZ
 
 from .helpers import format_time_short
 from .views import ActivityView
@@ -18,21 +18,6 @@ if TYPE_CHECKING:
     from cogs.activity import ActivityTracker
 
 logger = logging.getLogger("bot.utils.activity")
-
-MONTH_NAMES_RU = {
-    1: "Январь",
-    2: "Февраль",
-    3: "Март",
-    4: "Апрель",
-    5: "Май",
-    6: "Июнь",
-    7: "Июль",
-    8: "Август",
-    9: "Сентябрь",
-    10: "Октябрь",
-    11: "Ноябрь",
-    12: "Декабрь",
-}
 
 
 async def _get_report_channel(bot: discord.Client) -> discord.TextChannel | None:

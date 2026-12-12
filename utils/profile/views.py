@@ -15,12 +15,11 @@ from config import get_settings
 from utils.activity.helpers import format_time_short
 from utils.channel_permissions import public_message_channel_ids
 from utils.error_handler import get_incident_error_message, new_incident_id, safe_send
-from utils.time_utils import MOSCOW_TZ
+from utils.time_utils import MONTH_NAMES_RU, MOSCOW_TZ
 
 from .account_views import add_account_sections
 from .accounts import ProfileAccountService
 from .builder import (
-    MONTH_NAMES_RU,
     ProfileAccounts,
     ProfileMoment,
     ProfilePeriod,

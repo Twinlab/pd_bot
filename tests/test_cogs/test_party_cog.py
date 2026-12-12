@@ -13,7 +13,6 @@ from cogs.party import PartyCog
 from config.settings import BotSettings
 from utils.party.manager import PartyPhase
 from utils.party.state import PartyRecord, PartyStateStore
-from utils.time_utils import MOSCOW_TZ
 from utils.party.views import (
     PartyConfirmView,
     PartyPublishView,
@@ -21,6 +20,7 @@ from utils.party.views import (
     PartyView,
     _PartyDraft,
 )
+from utils.time_utils import MOSCOW_TZ
 
 
 @pytest.fixture
@@ -34,6 +34,7 @@ def patched_settings(party_settings: BotSettings):
     """Подменяет get_settings во всех местах, где он импортирован."""
     with (
         patch("cogs.party.get_settings", return_value=party_settings),
+        patch("utils.party.messages.get_settings", return_value=party_settings),
         patch("utils.party.views.get_settings", return_value=party_settings),
     ):
         yield party_settings
@@ -179,15 +180,15 @@ class TestLifecycle:
     async def test_cog_unload_preserves_active_party(self, cog: PartyCog) -> None:
         """Штатный рестарт сохраняет сбор, не объявляя его завершённым."""
         party = _make_party(cog)
-        cog._disable_dm_buttons = AsyncMock()
-        cog._refresh_public_embed = AsyncMock()
+        cog.messages.refresh_dms = AsyncMock()
+        cog.messages.refresh_public = AsyncMock()
 
         await cog.cog_unload()
 
         assert party.finalized is False
         assert cog.manager.get(party.id) is party
-        cog._disable_dm_buttons.assert_not_awaited()
-        cog._refresh_public_embed.assert_not_awaited()
+        cog.messages.refresh_dms.assert_not_awaited()
+        cog.messages.refresh_public.assert_not_awaited()
         cog._state_store.save.assert_awaited_once()
 
 
@@ -349,7 +350,7 @@ class TestSendDMs:
 
 
 class TestRefreshAllEmbeds:
-    """Тесты _refresh_all_embeds — публичный + DM-сообщения."""
+    """Тесты refresh_all — публичный + DM-сообщения."""
 
     @pytest.mark.asyncio
     async def test_slow_refresh_cannot_restore_buttons_after_finalization(
@@ -369,11 +370,11 @@ class TestRefreshAllEmbeds:
             displayed.append(view)
 
         message.edit = AsyncMock(side_effect=edit)
-        task = asyncio.create_task(cog._refresh_dm_embeds(party))
+        task = asyncio.create_task(cog.messages.refresh_dms(party))
         try:
             await asyncio.wait_for(editing.wait(), timeout=1)
             await cog.manager.cancel(party.id)
-            await cog._disable_dm_buttons(party)
+            await cog.messages.refresh_dms(party, close=True)
         finally:
             proceed.set()
             await task
@@ -388,7 +389,7 @@ class TestRefreshAllEmbeds:
         self, cog: PartyCog, patched_settings: BotSettings
     ) -> None:
         """edit() вызывается на каждом DM-сообщении в party.dm_messages."""
-        cog._refresh_public_embed = AsyncMock()  # type: ignore[method-assign]
+        cog.messages.refresh_public = AsyncMock()  # type: ignore[method-assign]
 
         party = _make_party(cog, count=2)
         msg_a = MagicMock(spec=discord.Message)
@@ -397,18 +398,18 @@ class TestRefreshAllEmbeds:
         msg_b.edit = AsyncMock()
         party.dm_messages = {200: msg_a, 300: msg_b}
 
-        await cog._refresh_all_embeds(party)
+        await cog.messages.refresh_all(party)
 
         msg_a.edit.assert_awaited_once()
         msg_b.edit.assert_awaited_once()
-        cog._refresh_public_embed.assert_awaited_once_with(party)
+        cog.messages.refresh_public.assert_awaited_once_with(party)
 
     @pytest.mark.asyncio
     async def test_dm_edit_failure_does_not_break_loop(
         self, cog: PartyCog, patched_settings: BotSettings
     ) -> None:
         """Если у одного DM edit упал — остальные всё равно обновляются."""
-        cog._refresh_public_embed = AsyncMock()  # type: ignore[method-assign]
+        cog.messages.refresh_public = AsyncMock()  # type: ignore[method-assign]
 
         party = _make_party(cog, count=2)
         broken = MagicMock(spec=discord.Message)
@@ -417,7 +418,7 @@ class TestRefreshAllEmbeds:
         ok.edit = AsyncMock()
         party.dm_messages = {200: broken, 300: ok}
 
-        await cog._refresh_all_embeds(party)
+        await cog.messages.refresh_all(party)
 
         ok.edit.assert_awaited_once()
 
@@ -429,8 +430,8 @@ class TestPartyView:
     async def test_ready_button_marks_ready(
         self, cog: PartyCog, patched_settings: BotSettings
     ) -> None:
-        """Нажатие «Готов» переводит юзера в joined и вызывает _refresh_all_embeds."""
-        cog._refresh_all_embeds = AsyncMock()  # type: ignore[method-assign]
+        """Нажатие «Готов» переводит юзера в joined и вызывает refresh_all."""
+        cog.messages.refresh_all = AsyncMock()  # type: ignore[method-assign]
         party = _make_party(cog, count=3)
         view = PartyView(cog=cog, party=party)
 
@@ -444,14 +445,14 @@ class TestPartyView:
 
         assert 200 in party.joined_order
         interaction.response.defer.assert_awaited_once()
-        cog._refresh_all_embeds.assert_awaited_once_with(party)
+        cog.messages.refresh_all.assert_awaited_once_with(party)
 
     @pytest.mark.asyncio
     async def test_decline_button_marks_declined(
         self, cog: PartyCog, patched_settings: BotSettings
     ) -> None:
         """Нажатие «Не готов» переводит юзера в declined."""
-        cog._refresh_all_embeds = AsyncMock()  # type: ignore[method-assign]
+        cog.messages.refresh_all = AsyncMock()  # type: ignore[method-assign]
         party = _make_party(cog, count=3)
         view = PartyView(cog=cog, party=party)
 
@@ -465,14 +466,14 @@ class TestPartyView:
 
         assert 200 in party.declined_order
         interaction.response.defer.assert_awaited_once()
-        cog._refresh_all_embeds.assert_awaited_once_with(party)
+        cog.messages.refresh_all.assert_awaited_once_with(party)
 
     @pytest.mark.asyncio
     async def test_cooldown_blocks_repeated_press(
         self, cog: PartyCog, patched_settings: BotSettings
     ) -> None:
         """Второе нажатие в пределах кулдауна — отказ ephemeral, embed не трогается."""
-        cog._refresh_all_embeds = AsyncMock()  # type: ignore[method-assign]
+        cog.messages.refresh_all = AsyncMock()  # type: ignore[method-assign]
         party = _make_party(cog, count=3)
         view = PartyView(cog=cog, party=party)
 
@@ -483,7 +484,7 @@ class TestPartyView:
         interaction1.response.send_message = AsyncMock()
 
         await view.handle_ready(interaction1)
-        assert cog._refresh_all_embeds.await_count == 1
+        assert cog.messages.refresh_all.await_count == 1
 
         # Второе нажатие сразу же — должно быть отвергнуто.
         interaction2 = MagicMock(spec=discord.Interaction)
@@ -498,14 +499,14 @@ class TestPartyView:
         interaction2.response.defer.assert_not_called()
         interaction2.response.send_message.assert_awaited_once()
         assert "подожди" in interaction2.response.send_message.await_args.args[0]
-        assert cog._refresh_all_embeds.await_count == 1
+        assert cog.messages.refresh_all.await_count == 1
 
     @pytest.mark.asyncio
     async def test_finalized_party_blocks_press(
         self, cog: PartyCog, patched_settings: BotSettings
     ) -> None:
         """Если пати уже закрыт — кнопка отвечает ephemeral про закрытие."""
-        cog._refresh_all_embeds = AsyncMock()  # type: ignore[method-assign]
+        cog.messages.refresh_all = AsyncMock()  # type: ignore[method-assign]
         party = _make_party(cog, count=3)
         view = PartyView(cog=cog, party=party)
         await cog.manager.cancel(party.id)
@@ -565,8 +566,8 @@ class TestFinalize:
     ) -> None:
         party = _make_party(cog)
         bot.get_guild.return_value = None
-        cog._disable_dm_buttons = AsyncMock()  # type: ignore[method-assign]
-        cog._refresh_public_embed = AsyncMock()  # type: ignore[method-assign]
+        cog.messages.refresh_dms = AsyncMock()  # type: ignore[method-assign]
+        cog.messages.refresh_public = AsyncMock()  # type: ignore[method-assign]
         deadline_task = MagicMock(spec=asyncio.Task)
         check_task = MagicMock(spec=asyncio.Task)
         cog._timers[party.id] = deadline_task
@@ -682,7 +683,7 @@ class TestReadyCheck:
         self, cog: PartyCog, patched_settings: BotSettings
     ) -> None:
         """При полной основе чек стартует, кандидату ставится confirm-view."""
-        cog._refresh_public_embed = AsyncMock()  # type: ignore[method-assign]
+        cog.messages.refresh_public = AsyncMock()  # type: ignore[method-assign]
         cog._start_check_loop = MagicMock()  # type: ignore[method-assign]
 
         party = _make_party(cog, count=2)
@@ -763,7 +764,7 @@ class TestReadyCheck:
         msg.channel.send = AsyncMock()
         party.dm_messages = {200: msg}
 
-        await cog._nudge_user(party, 200, "подтвердись!")
+        await cog.messages.nudge_user(party, 200, "подтвердись!")
 
         msg.channel.send.assert_awaited_once_with("<@200> подтвердись!")
 
@@ -775,7 +776,7 @@ class TestReadyCheck:
         party = _make_party(cog, count=2)
         party.dm_messages = {}
 
-        await cog._nudge_user(party, 200, "подтвердись!")
+        await cog.messages.nudge_user(party, 200, "подтвердись!")
 
     @pytest.mark.asyncio
     async def test_confirm_button_confirms_user(
@@ -783,7 +784,7 @@ class TestReadyCheck:
     ) -> None:
         """Кнопка «Подтверждаю» переносит юзера в confirmed и зовёт _after_confirm."""
         cog._after_confirm = AsyncMock()  # type: ignore[method-assign]
-        cog._refresh_public_embed = AsyncMock()  # type: ignore[method-assign]
+        cog.messages.refresh_public = AsyncMock()  # type: ignore[method-assign]
         cog._start_check_loop = MagicMock()  # type: ignore[method-assign]
         party = _make_party(cog, count=2)
         await cog.manager.mark_ready(party.id, user_id=200)
@@ -829,8 +830,7 @@ class TestReadyCheck:
         self, cog: PartyCog, patched_settings: BotSettings
     ) -> None:
         """_after_confirm закрывает сбор, когда подтвердили весь состав."""
-        cog._sync_check_views = AsyncMock()  # type: ignore[method-assign]
-        cog._refresh_public_embed = AsyncMock()  # type: ignore[method-assign]
+        cog.messages.refresh_check = AsyncMock()  # type: ignore[method-assign]
         cog._finalize = AsyncMock()  # type: ignore[method-assign]
 
         party = _make_party(cog, count=2)
@@ -1045,9 +1045,9 @@ class TestPartyPublishView:
 
     def _mock_broadcast_io(self, cog: PartyCog) -> None:
         cog._send_dms = AsyncMock(return_value=2)
-        cog._refresh_public_embed = AsyncMock()
-        cog._refresh_all_embeds = AsyncMock()
-        cog._disable_dm_buttons = AsyncMock()
+        cog.messages.refresh_public = AsyncMock()
+        cog.messages.refresh_all = AsyncMock()
+        cog.messages.refresh_dms = AsyncMock()
         cog._maybe_start_ready_check = AsyncMock()
 
     def _make_view(self, cog: PartyCog) -> PartyPublishView:
@@ -1278,7 +1278,7 @@ class TestPartyPublishView:
 
         assert not cog.manager.all_active()
         assert not cog._timers
-        cog._refresh_all_embeds.assert_not_awaited()
+        cog.messages.refresh_all.assert_not_awaited()
         cog._maybe_start_ready_check.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -1336,8 +1336,8 @@ class TestCreateAndBroadcast:
         self, cog: PartyCog, patched_settings: BotSettings
     ) -> None:
         """Постит placeholder, создаёт пати, рассылает DM и заводит таймер."""
-        cog._refresh_public_embed = AsyncMock()  # type: ignore[method-assign]
-        cog._refresh_all_embeds = AsyncMock()  # type: ignore[method-assign]
+        cog.messages.refresh_public = AsyncMock()  # type: ignore[method-assign]
+        cog.messages.refresh_all = AsyncMock()  # type: ignore[method-assign]
         cog._send_dms = AsyncMock(return_value=0)  # type: ignore[method-assign]
         cog._finalize_after = AsyncMock()  # type: ignore[method-assign]
         cog._maybe_start_ready_check = AsyncMock()  # type: ignore[method-assign]

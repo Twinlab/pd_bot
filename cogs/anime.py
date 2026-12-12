@@ -11,14 +11,21 @@ from datetime import UTC, datetime, time
 from io import BytesIO
 from pathlib import Path
 from time import time as unix_now
-from typing import Any, Literal, NamedTuple
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import aiohttp
 import discord
 from discord.ext import commands, tasks
 
-from config import get_settings
+from config import BotSettings, get_settings
+from utils.anime import (
+    SAFEBOORU_URL,
+    AnimePost,
+    danbooru_tags,
+    parse_danbooru_posts,
+    parse_safebooru_posts,
+)
 from utils.error_handler import command_error_handler, safe_send, safe_send_error
 from utils.models import AnimeCache
 from utils.scheduled_delivery import ScheduledDelivery
@@ -27,9 +34,6 @@ from utils.ui import image_card
 logger: logging.Logger = logging.getLogger("bot.cogs.anime")
 
 DANBOORU_API_URL = "https://danbooru.donmai.us/posts.json"
-DANBOORU_POST_URL = "https://danbooru.donmai.us/posts/{post_id}"
-ALLOWED_RATINGS: tuple[str, ...] = ("g", "s", "q", "e")
-IMAGE_EXTENSIONS: frozenset[str] = frozenset({"jpg", "jpeg", "png", "gif", "webp"})
 USER_AGENT = "pd_bot/1.0"
 MAX_IMAGE_BYTES = 25 * 1024 * 1024
 IMAGE_CONTENT_TYPES = {
@@ -39,30 +43,7 @@ IMAGE_CONTENT_TYPES = {
     "image/webp": "webp",
 }
 
-SAFEBOORU_URL = "https://safebooru.org/index.php"
 MAX_RETRIES = 5
-
-
-class AnimePost(NamedTuple):
-    """Минимальное описание поста Danbooru, нужное для публикации."""
-
-    url: str
-    post_id: int
-    score: int
-    rating: str
-    source: str
-    artists: str
-    characters: str
-    fallback_url: str = ""
-
-    @property
-    def post_url(self) -> str:
-        """Возвращает ссылку на пост с учётом пространства идентификаторов источника."""
-        if self.post_id < 0:
-            return f"{SAFEBOORU_URL}?page=post&s=view&id={-self.post_id}"
-        return DANBOORU_POST_URL.format(post_id=self.post_id)
-
-
 RATING_LABELS: dict[str, str] = {
     "g": "general",
     "s": "sensitive",
@@ -71,27 +52,12 @@ RATING_LABELS: dict[str, str] = {
 }
 
 
-def _format_tag_names(tag_string: str) -> str:
-    """Преобразует ``tag_string`` Danbooru в человекочитаемый список через запятую."""
-    names = [name.replace("_", " ") for name in tag_string.split() if name]
-    return ", ".join(names)
+def _needs_safebooru(status: int) -> bool:
+    return status in {0, 403, 429} or status >= 500
 
 
 def _build_post_view(post: AnimePost, color: discord.Color, *, media: str) -> discord.ui.LayoutView:
-    """Собирает «карточку» поста на Components V2.
-
-    Картинка идёт через ``MediaGallery`` — показывается целиком, без обрезки. Имя
-    персонажа (или запасной текст) служит кликабельной ссылкой на исходный пост
-    Danbooru. Художник и метаданные (score/rating) — отдельными ``TextDisplay``.
-
-    Args:
-        post: Пост Danbooru для публикации.
-        color: Цвет акцентной полосы контейнера.
-        media: Ссылка ``attachment://`` на приложенный файл изображения.
-
-    Returns:
-        Готовый ``LayoutView`` с контейнером, картинкой и метаданными.
-    """
+    """Собирает карточку со ссылкой на исходный пост и прикреплённым изображением."""
     source_url = post.post_url
     title = (
         post.characters[:256]
@@ -123,11 +89,7 @@ class AnimeCog(commands.Cog):
     """
 
     def __init__(self, bot: commands.Bot) -> None:
-        """Инициализирует ког, читает настройки и запускает фоновые задачи.
-
-        Args:
-            bot: Экземпляр discord.ext.commands.Bot.
-        """
+        """Настраивает расписание. Задачи стартуют после готовности Discord."""
         self.bot: commands.Bot = bot
         self._session: aiohttp.ClientSession | None = None
         settings = get_settings()
@@ -226,19 +188,7 @@ class AnimeCog(commands.Cog):
     async def get_anime_image(
         self, *, rating: str | None = None, tag: str | None = None
     ) -> AnimePost | None:
-        """Возвращает случайный отобранный по качеству пост, которого нет в кеше.
-
-        Сначала пробует франшиза-запрос (с вероятностью ``extra_tag_chance``), при неудаче
-        (и если тег не задан явно) — fallback на базовый тег через ``order:rank``.
-
-        Args:
-            rating: Рейтинг ``g``/``s``/``q``/``e``. При ``None`` берётся случайный из
-                ``settings.anime.ratings`` на каждую попытку.
-            tag: Явный тег франшизы. Если задан, fallback не применяется.
-
-        Returns:
-            ``AnimePost`` или ``None``, если ничего подходящего не нашлось.
-        """
+        """Выбирает свежий пост с учётом ручного тега и переопределения рейтинга."""
         await self._load_cache_from_db()
 
         settings = get_settings()
@@ -246,44 +196,39 @@ class AnimeCog(commands.Cog):
         if tag is not None:
             return await self._search_by_explicit_tag(settings, rating=rating, tag=tag)
 
-        for attempt in range(MAX_RETRIES):
-            logger.info(f"Попытка {attempt + 1}/{MAX_RETRIES} (основной запрос)...")
-            posts = await self._fetch_danbooru_posts(
-                settings, rating=self._pick_rating(settings, rating), tag=tag, use_extra=True
-            )
-            if self._last_api_status in {0, 403, 429} or self._last_api_status >= 500:
-                return await self._safebooru(settings, rating, tag)
-            if self._last_api_status == 401:
-                return None
-            candidate = self._pick_fresh(posts)
-            if candidate:
-                logger.info(
-                    f"Найден новый пост (ID: {candidate.post_id}, score: {candidate.score})"
-                )
-                return candidate
-
-        if tag is None:
-            for attempt in range(MAX_RETRIES):
-                logger.info(
-                    f"Попытка {attempt + 1}/{MAX_RETRIES} (fallback: базовый тег, order:rank)..."
-                )
+        # Вторая серия попыток использует только базовый тег. Рейтинг
+        # выбирается заново для каждой попытки, если не задан вручную.
+        for use_extra in (True, False):
+            mode = "основной запрос" if use_extra else "fallback: базовый тег, order:rank"
+            for attempt in range(1, MAX_RETRIES + 1):
+                logger.info("Попытка %s/%s (%s)...", attempt, MAX_RETRIES, mode)
                 posts = await self._fetch_danbooru_posts(
-                    settings, rating=self._pick_rating(settings, rating), tag=None, use_extra=False
+                    settings,
+                    rating=self._pick_rating(settings, rating),
+                    tag=None,
+                    use_extra=use_extra,
                 )
-                if self._last_api_status in {0, 403, 429} or self._last_api_status >= 500:
-                    return await self._safebooru(settings, rating, tag)
+                if _needs_safebooru(self._last_api_status):
+                    return await self._safebooru(settings, rating, None)
                 if self._last_api_status == 401:
                     return None
                 candidate = self._pick_fresh(posts)
                 if candidate:
-                    logger.info(f"Найден новый пост в fallback (ID: {candidate.post_id})")
+                    if use_extra:
+                        logger.info(
+                            "Найден новый пост (ID: %s, score: %s)",
+                            candidate.post_id,
+                            candidate.score,
+                        )
+                    else:
+                        logger.info("Найден новый пост в fallback (ID: %s)", candidate.post_id)
                     return candidate
 
         logger.error("Не удалось найти новый подходящий пост после всех попыток.")
         return None
 
     @staticmethod
-    def _pick_rating(settings: Any, override: str | None) -> str:
+    def _pick_rating(settings: BotSettings, override: str | None) -> str:
         """Возвращает рейтинг: явный override или случайный из ``settings.anime.ratings``."""
         if override:
             return override
@@ -296,62 +241,29 @@ class AnimeCog(commands.Cog):
         return random.choice(candidates) if candidates else None
 
     async def _fetch_danbooru_posts(
-        self, settings: Any, *, rating: str, tag: str | None, use_extra: bool
+        self, settings: BotSettings, *, rating: str, tag: str | None, use_extra: bool
     ) -> list[AnimePost]:
-        """Запрашивает посты с Danbooru и фильтрует их по качеству, рейтингу и тегам.
-
-        Из-за лимита Member (2 «обычных» тега; ``order:`` считается, ``rating:``/``score:``
-        — нет) применяются две стратегии:
-
-        - Франшиза (``use_extra`` сработал или задан ``tag``): ``<франшиза> order:random
-          rating:X score:>=N`` — истинный рандом; «девочка» проверяется по тегам поста.
-        - Базовый тег: ``<1girl|2girls> order:rank rating:X`` — ранг = качество, надёжно
-          даже на тяжёлом теге (страницы/``order:random`` на нём таймаутят на 3-сек лимите).
-
-        Args:
-            settings: Объект настроек бота.
-            rating: Конкретный рейтинг для этого запроса.
-            tag: Явный тег франшизы; иначе берётся случайный из ``extra_tags``.
-            use_extra: Разрешить уйти в франшиза-запрос (с вероятностью ``extra_tag_chance``).
-
-        Returns:
-            Список подходящих постов (может быть пустым).
-        """
-        franchise = tag
-        if franchise is None and use_extra and settings.anime.extra_tags:
-            if random.random() < settings.anime.extra_tag_chance:
-                franchise = random.choice(settings.anime.extra_tags)
-
-        require_girl = franchise is not None
-        if franchise is not None:
-            search_tags = [
-                franchise,
-                "order:random",
-                f"rating:{rating}",
-                f"score:>={settings.anime.min_score}",
-            ]
-        else:
-            base = random.choice(settings.anime.base_tags) if settings.anime.base_tags else "1girl"
-            search_tags = [base, "order:rank", f"rating:{rating}"]
-
-        status, data = await self._request_danbooru(
-            settings,
-            {"tags": " ".join(search_tags), "limit": str(settings.anime.limit)},
+        """При HTTP 500 повторяет тот же запрос с сортировкой по дате."""
+        search_tags, require_girl = danbooru_tags(
+            settings.anime, rating=rating, tag=tag, use_extra=use_extra
         )
-        if status != 200:
-            if status == 500:
-                latest_tags = [
-                    "order:id_desc" if item.startswith("order:") else item for item in search_tags
-                ]
-                status, data = await self._request_danbooru(
-                    settings, {"tags": " ".join(latest_tags), "limit": str(settings.anime.limit)}
-                )
+        limit = str(settings.anime.limit)
+        status, data = await self._request_danbooru(
+            settings, {"tags": " ".join(search_tags), "limit": limit}
+        )
+        if status == 500:
+            latest_tags = [
+                "order:id_desc" if item.startswith("order:") else item for item in search_tags
+            ]
+            status, data = await self._request_danbooru(
+                settings, {"tags": " ".join(latest_tags), "limit": limit}
+            )
         if status != 200:
             return []
-        return self._parse_posts(data, settings, rating, require_girl=require_girl)
+        return parse_danbooru_posts(data, settings.anime, rating, require_girl=require_girl)
 
     async def _request_danbooru(
-        self, settings: Any, params: dict[str, str]
+        self, settings: BotSettings, params: dict[str, str]
     ) -> tuple[int, list[Any]]:
         """Выполняет GET к Danbooru и возвращает ``(http_status, сырые посты)``.
 
@@ -392,26 +304,9 @@ class AnimeCog(commands.Cog):
         return 200, data
 
     async def _search_by_explicit_tag(
-        self, settings: Any, *, rating: str | None, tag: str
+        self, settings: BotSettings, *, rating: str | None, tag: str
     ) -> AnimePost | None:
-        """Ищет пост по явному тегу для ручной команды ``/post_anime``.
-
-        Фильтры автопостинга (``excluded_tags``/``base_tags``/require_girl) НЕ применяются —
-        они только для авто-публикаций. Берётся любой пост с этим тегом, заданным рейтингом
-        и ``score >= min_score``.
-
-        ``order:random`` на сверхпопулярных тегах (миллионы постов, напр. ``1girl``) Danbooru
-        отвечает HTTP 500. Тогда выбираем случайный пост из последних подходящих
-        и перебираем страницы, сохраняя рейтинг, оценку и защиту от повторов.
-
-        Args:
-            settings: Объект настроек бота.
-            rating: Рейтинг ``g``/``s``/``q``/``e`` или ``None`` (тогда случайный из конфига).
-            tag: Явный тег Danbooru.
-
-        Returns:
-            ``AnimePost`` или ``None``, если ничего подходящего не нашлось.
-        """
+        """Для ручного тега сохраняет выбранный рейтинг при переходе к последним постам."""
         chosen_rating = self._pick_rating(settings, rating)
         score_filter = f"score:>={settings.anime.min_score}"
         limit = str(settings.anime.limit)
@@ -431,12 +326,12 @@ class AnimeCog(commands.Cog):
                 logger.info("Случайный поиск Danbooru недоступен; переходим к последним постам.")
                 order = "order:id_desc"
                 continue
-            if status in {0, 403, 429} or status >= 500:
+            if _needs_safebooru(status):
                 return await self._safebooru(settings, rating, tag)
             if status != 200:
                 break
-            posts = self._parse_posts(
-                data, settings, chosen_rating, require_girl=False, apply_excluded=False
+            posts = parse_danbooru_posts(
+                data, settings.anime, chosen_rating, require_girl=False, apply_excluded=False
             )
 
             candidate = self._pick_fresh(posts)
@@ -454,7 +349,7 @@ class AnimeCog(commands.Cog):
         return None
 
     async def _safebooru(
-        self, settings: Any, rating: str | None, tag: str | None
+        self, settings: BotSettings, rating: str | None, tag: str | None
     ) -> AnimePost | None:
         """Ищет safe-арт на резервном источнике после сбоя основного API."""
         if (rating is not None and rating != "g") or (
@@ -485,44 +380,9 @@ class AnimeCog(commands.Cog):
                         rows = await response.json()
                     if not isinstance(rows, list) or not rows:
                         break
-                    candidates = []
-                    for row in rows:
-                        if not isinstance(row, dict) or row.get("rating") not in {
-                            "safe",
-                            "general",
-                        }:
-                            continue
-                        tags = set(str(row.get("tags", "")).split())
-                        if search not in tags or tags & excluded:
-                            continue
-                        url = str(row.get("file_url") or "")
-                        try:
-                            score = int(row.get("score") or 0)
-                            ident = int(row["id"])
-                        except (KeyError, TypeError, ValueError):
-                            continue
-                        if ident <= 0 or score < settings.anime.min_score:
-                            continue
-                        parsed = urlsplit(url)
-                        if (
-                            parsed.scheme != "https"
-                            or parsed.netloc != "safebooru.org"
-                            or parsed.path.rsplit(".", 1)[-1].lower() not in IMAGE_EXTENSIONS
-                        ):
-                            continue
-                        # Отрицательные ключи отделяют эти посты от старых ID Danbooru в кеше.
-                        candidates.append(
-                            AnimePost(
-                                url,
-                                -ident,
-                                score,
-                                "g",
-                                str(row.get("source") or ""),
-                                "",
-                                "",
-                                str(row.get("sample_url") or ""),
-                            )
-                        )
+                    candidates = parse_safebooru_posts(
+                        rows, search=search, min_score=settings.anime.min_score, excluded=excluded
+                    )
                     candidate = self._pick_fresh(candidates)
                     if candidate:
                         logger.info("Резерв Safebooru: выбран пост %s", -candidate.post_id)
@@ -530,68 +390,6 @@ class AnimeCog(commands.Cog):
         except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
             logger.warning("Сбой Safebooru: %s", type(exc).__name__)
         return None
-
-    def _parse_posts(
-        self,
-        data: list[Any],
-        settings: Any,
-        rating: str,
-        *,
-        require_girl: bool,
-        apply_excluded: bool = True,
-    ) -> list[AnimePost]:
-        """Отбирает из сырого ответа Danbooru пригодные для публикации посты.
-
-        Args:
-            data: Сырой список постов от API.
-            settings: Объект настроек бота.
-            rating: Ожидаемый рейтинг (пост с другим отбрасывается).
-            require_girl: Требовать наличие базового тега (``1girl``/``2girls``) в посте —
-                нужно для франшиза-запроса, где базовый тег не входит в сам запрос.
-            apply_excluded: Применять чёрный список ``excluded_tags``. Для ручного поиска
-                по явному тегу выключается (конфиг — только для автопостов).
-        """
-        excluded = set(settings.anime.excluded_tags) if apply_excluded else set()
-        base_tags = set(settings.anime.base_tags)
-        min_score = settings.anime.min_score
-        result: list[AnimePost] = []
-
-        for post in data:
-            if not isinstance(post, dict):
-                continue
-            post_id = post.get("id")
-            if post_id is None:
-                continue
-            if (post.get("file_ext") or "").lower() not in IMAGE_EXTENSIONS:
-                continue
-            url = post.get("file_url") or post.get("large_file_url")
-            if not url:
-                continue
-            if post.get("rating") != rating:
-                continue
-            score = int(post.get("score") or 0)
-            if score < min_score:
-                continue
-            tag_set = set((post.get("tag_string") or "").split())
-            if tag_set & excluded:
-                continue
-            if require_girl and not (tag_set & base_tags):
-                continue
-
-            result.append(
-                AnimePost(
-                    url=str(url),
-                    post_id=int(post_id),
-                    score=score,
-                    rating=str(post.get("rating") or ""),
-                    source=str(post.get("source") or ""),
-                    artists=_format_tag_names(post.get("tag_string_artist") or ""),
-                    characters=_format_tag_names(post.get("tag_string_character") or ""),
-                    fallback_url=str(post.get("large_file_url") or ""),
-                )
-            )
-
-        return result
 
     async def _download_image(self, post: AnimePost, *, max_bytes: int) -> discord.File:
         """Использует уменьшенную копию Danbooru, если оригинал не подходит для вложения."""
@@ -860,13 +658,14 @@ class AnimeCog(commands.Cog):
                 ephemeral=True,
             )
         else:
+            server_error = "Danbooru сейчас отвечает с ошибкой сервера. Попробуй позже."
             source_errors = {
                 401: "Danbooru отклонил авторизацию. Нужно проверить логин и API-ключ.",
                 403: "Danbooru сейчас не даёт боту доступ к картинкам (HTTP 403). Попробуй позже.",
                 429: "Danbooru ограничил частоту запросов. Попробуй немного позже.",
-                500: "Danbooru сейчас отвечает с ошибкой сервера. Попробуй позже.",
-                502: "Danbooru сейчас отвечает с ошибкой сервера. Попробуй позже.",
-                503: "Danbooru сейчас отвечает с ошибкой сервера. Попробуй позже.",
+                500: server_error,
+                502: server_error,
+                503: server_error,
             }
             await safe_send_error(
                 ctx,
@@ -877,11 +676,7 @@ class AnimeCog(commands.Cog):
             )
 
     async def _check_channel_exists(self) -> bool:
-        """Проверяет существование настроенного канала для публикации.
-
-        Returns:
-            ``True``, если канал существует и доступен, иначе ``False``.
-        """
+        """Проверяет доступность настроенного канала публикации."""
         if not self.channel_id:
             logger.error("ID канала для публикации аниме не настроен.")
             return False
@@ -895,10 +690,6 @@ class AnimeCog(commands.Cog):
 
 
 async def setup(bot: commands.Bot) -> None:
-    """Загружает ког AnimeCog в бота.
-
-    Args:
-        bot: Экземпляр бота Discord.
-    """
+    """Регистрирует ког публикации аниме."""
     await bot.add_cog(AnimeCog(bot))
     logger.info("Ког AnimeCog успешно загружен.")

@@ -43,23 +43,22 @@ class TestIncrement:
         assert row.messages == 1
 
     async def test_add_voice_creates_when_missing(self, manager, stats_db):
-        await manager.add_voice_seconds(123, 300)
+        await manager.add_voice_intervals({(123, date(2026, 7, 23)): 300})
         row = await DailyUserStats.get(discord_user_id=123)
         assert (row.messages, row.voice_seconds) == (0, 300)
 
     async def test_add_voice_preserves_messages_and_other_days(self, manager, stats_db):
         day = date(2026, 7, 23)
         await manager.add_message(123, target_date=day)
-        await manager.add_voice_seconds(123, 300, target_date=day)
-        await manager.add_voice_seconds(123, 60, target_date=day)
-        await manager.add_voice_seconds(123, 20, target_date=date(2026, 7, 24))
+        await manager.add_voice_intervals({(123, day): 300})
+        await manager.add_voice_intervals({(123, day): 60, (123, date(2026, 7, 24)): 20})
         row = await DailyUserStats.get(discord_user_id=123, date="2026-07-23")
         assert (row.messages, row.voice_seconds) == (1, 360)
         assert await DailyUserStats.all().count() == 2
 
     @pytest.mark.parametrize("seconds", [0, -60])
     async def test_non_positive_delta(self, manager, stats_db, seconds):
-        await manager.add_voice_seconds(123, seconds)
+        await manager.add_voice_intervals({(123, date(2026, 7, 23)): seconds})
         assert await DailyUserStats.all().count() == 0
 
     async def test_database_error_is_not_silenced(self, manager, stats_db):
@@ -67,7 +66,7 @@ class TestIncrement:
             patch.object(stats_db, "execute_query", side_effect=RuntimeError("db unavailable")),
             pytest.raises(RuntimeError, match="db unavailable"),
         ):
-            await manager.add_voice_seconds(123, 300)
+            await manager.add_voice_intervals({(123, date(2026, 7, 23)): 300})
 
 
 class TestPendingDailyDates:

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
-import os
 from pathlib import Path
 from typing import Annotated, Literal, Self
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from utils import json_state
 
 from .manager import Party, PartyPhase
 
@@ -113,23 +113,9 @@ class PartyStateStore:
         json.loads(content, object_pairs_hook=_unique_keys)
         return PartySnapshot.model_validate_json(content)
 
-    def _write(self, snapshot: PartySnapshot) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(".tmp")
-        with temporary.open("w", encoding="utf-8") as stream:
-            stream.write(snapshot.model_dump_json(indent=2))
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, self.path)
-
     async def save(self, snapshot: PartySnapshot) -> None:
         """Дожидается атомарной записи даже при отмене вызывающей задачи."""
-        write = asyncio.create_task(asyncio.to_thread(self._write, snapshot))
-        try:
-            await asyncio.shield(write)
-        except asyncio.CancelledError:
-            await write
-            raise
+        await json_state.save_snapshot(self.path, snapshot)
 
 
 def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:

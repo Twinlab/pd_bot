@@ -7,7 +7,7 @@ import logging
 from datetime import UTC, datetime, time
 
 import discord
-from discord import ButtonStyle, Interaction, app_commands, ui
+from discord import app_commands
 from discord.ext import commands, tasks
 
 from config import get_settings
@@ -15,311 +15,15 @@ from utils.channel_permissions import public_message_channel_ids
 from utils.error_handler import command_error_handler, safe_send_error
 from utils.role_reaction_data_manager import RoleReactionDataManager
 from utils.time_utils import MOSCOW_TZ
-from utils.top_reactions_data_manager import (
-    AuthorLeaderboardEntry,
-    LeaderboardEntry,
-    PeriodType,
-    TopReactionsDataManager,
-)
-
-RU_MONTHS: dict[int, str] = {
-    1: "январь",
-    2: "февраль",
-    3: "март",
-    4: "апрель",
-    5: "май",
-    6: "июнь",
-    7: "июль",
-    8: "август",
-    9: "сентябрь",
-    10: "октябрь",
-    11: "ноябрь",
-    12: "декабрь",
-}
-
-# Экранируем разметку ссылок и кода, сохраняя эмодзи и упоминания Discord.
-_PREVIEW_TRANSLATE = str.maketrans(
-    {
-        "\\": r"\\",
-        "[": r"\[",
-        "]": r"\]",
-        "`": r"\`",
-    }
+from utils.top_reactions_data_manager import PeriodType, TopReactionsDataManager
+from utils.ui.top_reactions import (
+    LeaderboardKind,
+    TopReactionsView,
+    leaderboard_view,
+    monthly_report_view,
 )
 
 logger = logging.getLogger("bot.cogs.top_reactions")
-
-
-def _period_label(period: PeriodType, *, year: int | None = None, month: int | None = None) -> str:
-    """Краткое описание выбранного периода для заголовка embed."""
-    if year is not None and month is not None:
-        return f"{RU_MONTHS.get(month, str(month))} {year}"
-    if year is not None:
-        return f"{year}"
-    if month is not None:
-        return f"{RU_MONTHS.get(month, str(month))}"
-    if period == "month":
-        return "месяц"
-    if period == "year":
-        return "год"
-    return "всё время"
-
-
-def _format_author(member: discord.Member | discord.User | None, author_id: int) -> str:
-    """Возвращает упоминание участника или fallback с ID."""
-    if member is None:
-        return f"<@{author_id}>"
-    return member.mention
-
-
-def _format_preview(content: str, max_len: int) -> str:
-    """Готовит превью сообщения для вывода обычным текстом (в blockquote).
-
-    Схлопывает whitespace в один пробел, обрезает до `max_len` и эскейпит лишь
-    то, что ломает вёрстку (`[ ] \\``), оставляя кастомные эмодзи и упоминания
-    как есть — Discord их корректно отрисует вне masked-link.
-    """
-    text = " ".join(content.split())
-    if not text:
-        return "*(вложение / без текста)*"
-    if len(text) > max_len:
-        text = text[: max_len - 1] + "…"
-    return text.translate(_PREVIEW_TRANSLATE)
-
-
-def _leaderboard_container(*, title: str, body: str, footer: str | None) -> ui.Container:
-    """Оборачивает заголовок/тело/футер лидерборда в CV2-контейнер.
-
-    Заголовок идёт как ``## ...``, футер (номер страницы) — мелким текстом
-    ``-# ...``. Цвет акцентной полосы — дефолтный цвет бота.
-    """
-    container: ui.Container = ui.Container(
-        accent_colour=get_settings().get_discord_color("default")
-    )
-    container.add_item(ui.TextDisplay(f"## {title}"))
-    container.add_item(ui.TextDisplay(body))
-    if footer:
-        container.add_item(ui.TextDisplay(f"-# {footer}"))
-    return container
-
-
-def _build_messages_container(
-    *,
-    entries: list[LeaderboardEntry],
-    page: int,
-    total_pages: int,
-    period: PeriodType,
-    guild: discord.Guild | None,
-    year: int | None = None,
-    month: int | None = None,
-) -> ui.Container:
-    """CV2-контейнер одной страницы лидерборда сообщений.
-
-    Каждая позиция: ранг, счётчик уникальных реакторов, упоминание автора,
-    кликабельный заголовок-ссылка на сообщение и превью текста.
-    """
-    settings = get_settings()
-    title = f"🏆 Топ сообщений · {_period_label(period, year=year, month=month)}"
-
-    if not entries:
-        return _leaderboard_container(
-            title=title,
-            body="*Пока нет сообщений с реакциями за этот период.*",
-            footer=None,
-        )
-
-    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
-    parts: list[str] = []
-    base_rank = page * settings.top_reactions.per_page
-    preview_len = settings.top_reactions.preview_inline_length
-
-    for offset, entry in enumerate(entries, start=1):
-        rank = base_rank + offset
-        prefix = medals.get(rank, f"`#{rank}`")
-
-        member = guild.get_member(entry.author_id) if guild else None
-        author = _format_author(member, entry.author_id)
-
-        preview = _format_preview(entry.content, preview_len)
-        hist_marker = " *(архив)*" if entry.is_historical else ""
-
-        parts.append(
-            f"{prefix} **{entry.reactor_count}** реакций{hist_marker} • {author}\n"
-            f"> {preview}  •  [перейти ↗]({entry.jump_url})"
-        )
-
-    footer = f"Страница {page + 1} из {total_pages}" if total_pages > 1 else None
-    return _leaderboard_container(title=title, body="\n\n".join(parts), footer=footer)
-
-
-def _build_authors_container(
-    *,
-    entries: list[AuthorLeaderboardEntry],
-    page: int,
-    total_pages: int,
-    period: PeriodType,
-    guild: discord.Guild | None,
-    year: int | None = None,
-    month: int | None = None,
-) -> ui.Container:
-    """CV2-контейнер одной страницы лидерборда авторов.
-
-    Каждая позиция: ранг, упоминание автора, суммарное число реакций по всем
-    его сообщениям и количество сообщений, попавших в сумму.
-    """
-    settings = get_settings()
-    title = f"👑 Топ авторов · {_period_label(period, year=year, month=month)}"
-
-    if not entries:
-        return _leaderboard_container(
-            title=title,
-            body="*Пока нет авторов с реакциями за этот период.*",
-            footer=None,
-        )
-
-    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
-    parts: list[str] = []
-    base_rank = page * settings.top_reactions.per_page
-
-    for offset, entry in enumerate(entries, start=1):
-        rank = base_rank + offset
-        prefix = medals.get(rank, f"`#{rank}`")
-
-        member = guild.get_member(entry.author_id) if guild else None
-        author = _format_author(member, entry.author_id)
-
-        parts.append(
-            f"{prefix} {author} — **{entry.total_reactions}** реакций "
-            f"за {entry.message_count} сообщ."
-        )
-
-    footer = f"Страница {page + 1} из {total_pages}" if total_pages > 1 else None
-    return _leaderboard_container(title=title, body="\n".join(parts), footer=footer)
-
-
-class _LeaderboardPager(ui.ActionRow["TopReactionsView"]):
-    """Ряд кнопок пагинации внутри :class:`TopReactionsView` (Components V2)."""
-
-    @ui.button(label="⬅️ Назад", style=ButtonStyle.gray, custom_id="top_reactions_prev")
-    async def prev_button(self, interaction: Interaction, button: ui.Button) -> None:
-        await self.view.change_page(interaction, -1)
-
-    @ui.button(label="Вперёд ➡️", style=ButtonStyle.gray, custom_id="top_reactions_next")
-    async def next_button(self, interaction: Interaction, button: ui.Button) -> None:
-        await self.view.change_page(interaction, 1)
-
-
-class TopReactionsView(ui.LayoutView):
-    """CV2-LayoutView с пагинацией лидерборда сообщений или авторов.
-
-    Один универсальный класс — отрисовка зависит от типа элементов в
-    ``entries`` (LeaderboardEntry → топ сообщений, AuthorLeaderboardEntry →
-    топ авторов). Контейнер пересобирается на каждой смене страницы.
-    """
-
-    def __init__(
-        self,
-        *,
-        entries: list[LeaderboardEntry] | list[AuthorLeaderboardEntry],
-        period: PeriodType,
-        per_page: int,
-        guild: discord.Guild | None,
-        invoker_id: int,
-        timeout: int,
-        year: int | None = None,
-        month: int | None = None,
-    ) -> None:
-        super().__init__(timeout=timeout)
-        self.entries = entries
-        self.period = period
-        self.per_page = per_page
-        self.guild = guild
-        self.invoker_id = invoker_id
-        self.year = year
-        self.month = month
-        self.current_page = 0
-        self.total_pages = max(1, (len(entries) + per_page - 1) // per_page)
-        self.message: discord.Message | None = None
-        self._pager = _LeaderboardPager()
-        self._render()
-
-    def _page_entries(
-        self,
-    ) -> list[LeaderboardEntry] | list[AuthorLeaderboardEntry]:
-        start = self.current_page * self.per_page
-        end = start + self.per_page
-        return self.entries[start:end]  # type: ignore[return-value]
-
-    def _build_container(self) -> ui.Container:
-        page_entries = self._page_entries()
-        if page_entries and isinstance(page_entries[0], AuthorLeaderboardEntry):
-            return _build_authors_container(
-                entries=page_entries,  # type: ignore[arg-type]
-                page=self.current_page,
-                total_pages=self.total_pages,
-                period=self.period,
-                guild=self.guild,
-                year=self.year,
-                month=self.month,
-            )
-        return _build_messages_container(
-            entries=page_entries,  # type: ignore[arg-type]
-            page=self.current_page,
-            total_pages=self.total_pages,
-            period=self.period,
-            guild=self.guild,
-            year=self.year,
-            month=self.month,
-        )
-
-    def _update_buttons(self) -> None:
-        for item in self._pager.children:
-            if not isinstance(item, ui.Button):
-                continue
-            if item.custom_id == "top_reactions_prev":
-                item.disabled = self.current_page == 0
-            elif item.custom_id == "top_reactions_next":
-                item.disabled = self.current_page >= self.total_pages - 1
-
-    def _render(self) -> None:
-        """Пересобирает LayoutView под текущую страницу (контейнер + пагинация)."""
-        self.clear_items()
-        container = self._build_container()
-        if self.total_pages > 1:
-            container.add_item(self._pager)
-            self._update_buttons()
-        self.add_item(container)
-
-    async def interaction_check(self, interaction: Interaction) -> bool:
-        """Только инициатор может листать страницы."""
-        if interaction.user.id != self.invoker_id:
-            await interaction.response.send_message(
-                "Только тот, кто вызвал команду, может листать страницы.", ephemeral=True
-            )
-            return False
-        return True
-
-    async def change_page(self, interaction: Interaction, delta: int) -> None:
-        """Сдвигает страницу на ``delta`` и перерисовывает сообщение."""
-        new_page = self.current_page + delta
-        if 0 <= new_page <= self.total_pages - 1:
-            self.current_page = new_page
-            self._render()
-            await interaction.response.edit_message(
-                view=self, allowed_mentions=discord.AllowedMentions.none()
-            )
-        else:
-            await interaction.response.defer()
-
-    async def on_timeout(self) -> None:
-        for item in self._pager.children:
-            if isinstance(item, ui.Button):
-                item.disabled = True
-        if self.message:
-            try:
-                await self.message.edit(view=self, allowed_mentions=discord.AllowedMentions.none())
-            except discord.HTTPException:
-                pass
 
 
 class TopReactionsCog(commands.Cog):
@@ -350,13 +54,7 @@ class TopReactionsCog(commands.Cog):
         logger.info(f"Ког {self.__class__.__name__} выгружен.")
 
     async def _build_excluded_message_ids(self, guild: discord.Guild | None) -> set[int]:
-        """Собирает чёрный список id сообщений на момент выдачи лидерборда.
-
-        В список попадают:
-          1. `top_reactions.ignored_message_ids` из YAML — ручной чёрный список.
-          2. id сообщения role-реакций (если включено `ignore_role_reaction_message`
-             и оно вообще существует на этом гилде).
-        """
+        """Учитывает ручные исключения и текущее сообщение с кнопками ролей."""
         settings = get_settings()
         excluded: set[int] = set(settings.top_reactions.ignored_message_ids)
 
@@ -373,21 +71,13 @@ class TopReactionsCog(commands.Cog):
         return excluded
 
     def _bot_user_ids(self, guild: discord.Guild | None) -> set[int]:
-        """ID ботов гилда — чтобы исключать их из лидербордов (авторы + реакторы).
-
-        Пусто, если выключено настройкой ``ignore_bots`` или гилд недоступен.
-        """
+        """Исключает ботов и как авторов, и как поставивших реакции."""
         if guild is None or not get_settings().top_reactions.ignore_bots:
             return set()
         return {member.id for member in guild.members if member.bot}
 
     async def _backfill_message(self, message: discord.Message) -> None:
-        """Сохраняет сообщение и все его текущие реакции в БД.
-
-        Вызывается при первом событии реакции на ранее неизвестное сообщение —
-        чтобы счётчик уникальных реакторов сразу отражал реальное состояние.
-        Реакции бота игнорируются.
-        """
+        """Для нового сообщения учитывает все уже поставленные реакции."""
         await self.manager.upsert_message(
             message_id=message.id,
             channel_id=message.channel.id,
@@ -419,10 +109,7 @@ class TopReactionsCog(commands.Cog):
     async def _ensure_message_known(
         self, channel_id: int, message_id: int
     ) -> discord.Message | None:
-        """Гарантирует, что сообщение есть в БД. Возвращает discord.Message если был fetch, иначе None.
-
-        Если сообщение неизвестно — фетчим его и делаем backfill всех текущих реакций.
-        """
+        """Возвращает сообщение только при первой успешной загрузке вместе с реакциями."""
         if await self.manager.message_exists(message_id):
             return None
 
@@ -430,7 +117,7 @@ class TopReactionsCog(commands.Cog):
         if channel is None:
             try:
                 channel = await self.bot.fetch_channel(channel_id)
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            except discord.HTTPException:
                 return None
 
         if not isinstance(channel, (discord.TextChannel, discord.Thread, discord.VoiceChannel)):
@@ -495,73 +182,56 @@ class TopReactionsCog(commands.Cog):
         """Сообщение удалено — помечаем в БД (jump_url работать не будет)."""
         await self.manager.mark_deleted(payload.message_id)
 
-    def _resolve_query_params(
-        self, *, month: int | None, year: int | None, all_time: bool
-    ) -> tuple[PeriodType, int | None, int | None, int]:
-        """Сводит (month, year, all_time) к (period, year, month, limit).
-
-        Явные year/month имеют приоритет; all_time переопределяет всё.
-        Ручные команды всегда берут расширенный лимит
-        ``all_time_top`` — так лидерборд листается (``live_top`` оставлен только
-        для авто-отчёта, который одной страницей шлёт топ месяца).
-        """
-        settings = get_settings()
-        if all_time:
-            return "all", None, None, settings.top_reactions.all_time_top
-        # Явно заданные год и месяц имеют приоритет при вычислении границ периода.
-        return "month", year, month, settings.top_reactions.all_time_top
-
-    async def _validate_period_args(
-        self, ctx: commands.Context, *, month: int | None, year: int | None
-    ) -> bool:
-        """Возвращает True, если аргументы валидны. Иначе шлёт ошибку и False."""
-        if month is not None and not (1 <= month <= 12):
-            await safe_send_error(ctx, "Месяц должен быть от 1 до 12.")
-            return False
-        if year is not None and not (2000 <= year <= 2100):
-            await safe_send_error(ctx, "Год должен быть в диапазоне 2000–2100.")
-            return False
-        return True
-
-    async def _send_leaderboard(
+    async def _show_leaderboard(
         self,
         ctx: commands.Context,
         *,
-        entries: list[LeaderboardEntry] | list[AuthorLeaderboardEntry],
-        period_kind: PeriodType,
-        year_arg: int | None,
-        month_arg: int | None,
-        empty_container_factory: object,
+        kind: LeaderboardKind,
+        month: int | None,
+        year: int | None,
+        all_time: bool,
     ) -> None:
-        """Общий путь отправки: пустая выдача → один CV2-контейнер, иначе — пагинация."""
-        settings = get_settings()
-        if not entries:
-            container = empty_container_factory(  # type: ignore[operator]
-                entries=[],
-                page=0,
-                total_pages=1,
-                period=period_kind,
-                guild=ctx.guild,
-                year=year_arg,
-                month=month_arg,
-            )
-            empty_view: ui.LayoutView = ui.LayoutView(timeout=None)
-            empty_view.add_item(container)
-            await ctx.send(view=empty_view, allowed_mentions=discord.AllowedMentions.none())
+        if getattr(ctx, "interaction", None) is not None:
+            await ctx.defer()
+
+        if month is not None and not 1 <= month <= 12:
+            await safe_send_error(ctx, "Месяц должен быть от 1 до 12.")
+            return
+        if year is not None and not 2000 <= year <= 2100:
+            await safe_send_error(ctx, "Год должен быть в диапазоне 2000–2100.")
             return
 
-        view = TopReactionsView(
-            entries=entries,
-            period=period_kind,
-            per_page=settings.top_reactions.per_page,
+        period: PeriodType = "all" if all_time else "month"
+        if all_time:
+            month = year = None
+
+        cfg = get_settings().top_reactions
+        excluded = await self._build_excluded_message_ids(ctx.guild)
+        query = self.manager.get_leaderboard if kind == "messages" else self.manager.get_top_authors
+        entries = await query(
+            period=period,
+            limit=cfg.all_time_top,
+            year=year,
+            month=month,
+            allowed_channel_ids=public_message_channel_ids(ctx.guild)
+            if kind == "messages"
+            else None,
+            excluded_message_ids=excluded,
+            excluded_user_ids=self._bot_user_ids(ctx.guild),
+            ignore_self_reactions=cfg.ignore_self_reactions,
+        )
+        view = leaderboard_view(
+            entries,
+            kind=kind,
+            period=period,
             guild=ctx.guild,
             invoker_id=ctx.author.id,
-            timeout=settings.top_reactions.view_timeout,
-            year=year_arg,
-            month=month_arg,
+            year=year,
+            month=month,
         )
         message = await ctx.send(view=view, allowed_mentions=discord.AllowedMentions.none())
-        view.message = message
+        if isinstance(view, TopReactionsView):
+            view.message = message
 
     @commands.hybrid_command(
         name="topreactions",
@@ -592,35 +262,8 @@ class TopReactionsCog(commands.Cog):
             * ``month`` + ``year`` → конкретный месяц;
             * ``all_time=True`` → за всё время (поверх month/year).
         """
-        is_interaction = hasattr(ctx, "interaction") and ctx.interaction is not None
-        if is_interaction:
-            await ctx.defer()
-
-        if not await self._validate_period_args(ctx, month=month, year=year):
-            return
-
-        period_kind, year_arg, month_arg, limit = self._resolve_query_params(
-            month=month, year=year, all_time=all_time
-        )
-        excluded_message_ids = await self._build_excluded_message_ids(ctx.guild)
-
-        entries = await self.manager.get_leaderboard(
-            period=period_kind,
-            limit=limit,
-            year=year_arg,
-            month=month_arg,
-            allowed_channel_ids=public_message_channel_ids(ctx.guild),
-            excluded_message_ids=excluded_message_ids,
-            excluded_user_ids=self._bot_user_ids(ctx.guild),
-            ignore_self_reactions=get_settings().top_reactions.ignore_self_reactions,
-        )
-        await self._send_leaderboard(
-            ctx,
-            entries=entries,
-            period_kind=period_kind,
-            year_arg=year_arg,
-            month_arg=month_arg,
-            empty_container_factory=_build_messages_container,
+        await self._show_leaderboard(
+            ctx, kind="messages", month=month, year=year, all_time=all_time
         )
 
     @commands.hybrid_command(
@@ -649,43 +292,11 @@ class TopReactionsCog(commands.Cog):
         в выбранном диапазоне (см. ``TopReactionsDataManager.get_top_authors``).
         Период разбирается так же, как у /topreactions.
         """
-        is_interaction = hasattr(ctx, "interaction") and ctx.interaction is not None
-        if is_interaction:
-            await ctx.defer()
-
-        if not await self._validate_period_args(ctx, month=month, year=year):
-            return
-
-        period_kind, year_arg, month_arg, limit = self._resolve_query_params(
-            month=month, year=year, all_time=all_time
-        )
-        excluded_message_ids = await self._build_excluded_message_ids(ctx.guild)
-
-        entries = await self.manager.get_top_authors(
-            period=period_kind,
-            limit=limit,
-            year=year_arg,
-            month=month_arg,
-            excluded_message_ids=excluded_message_ids,
-            excluded_user_ids=self._bot_user_ids(ctx.guild),
-            ignore_self_reactions=get_settings().top_reactions.ignore_self_reactions,
-        )
-        await self._send_leaderboard(
-            ctx,
-            entries=entries,
-            period_kind=period_kind,
-            year_arg=year_arg,
-            month_arg=month_arg,
-            empty_container_factory=_build_authors_container,
-        )
+        await self._show_leaderboard(ctx, kind="authors", month=month, year=year, all_time=all_time)
 
     @tasks.loop(time=time(hour=9, minute=1, tzinfo=UTC))  # 12:01 МСК (после отчёта по играм)
     async def monthly_report(self) -> None:
-        """Фоновая задача: 1-го числа в 12:01 МСК шлёт топ за прошлый месяц.
-
-        ``tasks.loop(time=...)`` срабатывает каждый день в указанное время —
-        фильтр по 1-му числу делаем сами, по аналогии с ActivityTracker.
-        """
+        """Первого числа в 12:01 МСК отправляет рейтинг за предыдущий месяц."""
         try:
             today = datetime.now(MOSCOW_TZ).date()
             if today.day != 1:
@@ -705,19 +316,14 @@ class TopReactionsCog(commands.Cog):
             logger.error(f"monthly_report: критическая ошибка: {e}", exc_info=True)
 
     async def _send_monthly_top_messages_report(self, year: int, month: int) -> bool:
-        """Собирает и публикует embed с топом сообщений за конкретный месяц.
-
-        Отправляется в канал ``channels.activity_reports``. Возвращает True при
-        успешной отправке. Если канал не найден или данных нет — пишет в лог
-        и возвращает False (без падения).
-        """
+        """Публикует первую страницу рейтинга, если канал доступен и есть результаты."""
         settings = get_settings()
         channel_id = settings.channels.activity_reports
         channel = self.bot.get_channel(channel_id)
         if channel is None:
             try:
                 channel = await self.bot.fetch_channel(channel_id)
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException) as e:
+            except discord.HTTPException as e:
                 logger.error(f"monthly_report: канал {channel_id} недоступен: {e}")
                 return False
 
@@ -746,26 +352,13 @@ class TopReactionsCog(commands.Cog):
             )
             return False
 
-        per_page = settings.top_reactions.per_page
-        total_pages = max(1, (len(entries) + per_page - 1) // per_page)
-        container = _build_messages_container(
-            entries=entries[:per_page],
-            page=0,
-            total_pages=total_pages,
-            period="month",
+        report_view = monthly_report_view(
+            entries,
             guild=guild,
+            per_page=settings.top_reactions.per_page,
             year=year,
             month=month,
         )
-        # В Components V2 заголовок передаётся через TextDisplay, поскольку content недоступен.
-        report_view: ui.LayoutView = ui.LayoutView(timeout=None)
-        report_view.add_item(
-            ui.TextDisplay(
-                f"📊 Ежемесячный отчёт по реакциям за **{RU_MONTHS.get(month, str(month))} {year}**"
-            )
-        )
-        report_view.add_item(container)
-
         try:
             await channel.send(view=report_view, allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException as e:
@@ -778,13 +371,8 @@ class TopReactionsCog(commands.Cog):
         return True
 
     async def cog_command_error(self, ctx: commands.Context, error: Exception) -> None:
-        """Обрабатывает MissingPermissions с понятным «тест-режим» сообщением.
-
-        Всё остальное отдаём глобальному обработчику в ``handlers/events.py``.
-        """
+        """Объясняет отказ в доступе, прочие ошибки передаёт глобальному обработчику."""
         if isinstance(error, commands.MissingPermissions):
-            from utils.error_handler import safe_send_error
-
             await safe_send_error(
                 ctx,
                 "Команда сейчас в тест-режиме и доступна только администраторам сервера.",

@@ -121,8 +121,6 @@ class TestTwitchCogInitAndLoad:
             patch("cogs.twitch.get_settings", return_value=mock_bot.settings),
         ):
             cog = TwitchCog(mock_bot)
-            assert cog.client_id == "fake_twitch_id"
-            assert cog.client_secret == "fake_twitch_secret"
             assert cog.twitch_api is not None
             MockTwitchAPIConstructor.assert_called_once_with("fake_twitch_id", "fake_twitch_secret")
 
@@ -136,8 +134,6 @@ class TestTwitchCogInitAndLoad:
             patch("cogs.twitch.get_settings", return_value=mock_bot.settings),
         ):
             cog = TwitchCog(mock_bot)
-            assert cog.client_id == ""
-            assert cog.client_secret == ""
             assert cog.twitch_api is None
             MockTwitchAPIConstructor.assert_not_called()
             mock_logger_warning.assert_called_once()
@@ -702,9 +698,8 @@ class TestCheckStreamsTask:
         user_id = "user456"
 
         twitch_cog.streamers_cache[twitch_username] = {
-            "user_id": user_id,
             "is_live": True,
-            "stream_data": {"id": "oldStream"},
+            "last_stream_id": "oldStream",
         }
         streamers_db_data = [
             {
@@ -982,3 +977,26 @@ async def test_setup_function(mock_bot: commands.Bot):
         mock_bot.add_cog.assert_called_once()
         assert isinstance(mock_bot.add_cog.call_args[0][0], TwitchCog)
         mock_logger_info.assert_called_once_with("Ког TwitchCog успешно загружен.")
+
+
+async def test_same_stream_after_interruption_does_not_notify_twice(twitch_cog, mock_data_manager):
+    twitch_cog.send_stream_notification = AsyncMock(return_value=True)
+    subscription = {"is_live": True, "last_stream_id": "old", "channel_id": 42}
+    live = {"id": "old", "title": "Старый эфир"}
+    await twitch_cog._sync_stream(1, "player", subscription, None)
+    await twitch_cog._sync_stream(1, "player", subscription, live)
+    await twitch_cog._sync_stream(1, "player", subscription, live)
+
+    twitch_cog.send_stream_notification.assert_not_awaited()
+    mock_data_manager.update_notification_time.assert_not_awaited()
+    assert mock_data_manager.update_streamer_status.await_args_list == [
+        (("player", 1, False), {}),
+        (("player", 1, True, "old"), {}),
+    ]
+
+    new = {"id": "next", "title": "Следующий эфир"}
+    await twitch_cog._sync_stream(1, "player", subscription, new)
+    await twitch_cog._sync_stream(1, "player", subscription, new)
+    twitch_cog.send_stream_notification.assert_awaited_once_with(1, 42, "player", new)
+    mock_data_manager.update_notification_time.assert_awaited_once_with("player", 1, "next")
+    assert twitch_cog.streamers_cache["player"] == {"is_live": True, "last_stream_id": "next"}

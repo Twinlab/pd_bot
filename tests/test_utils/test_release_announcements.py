@@ -9,6 +9,7 @@ import discord
 import pytest
 from pydantic import ValidationError
 
+from utils import json_state
 from utils.release_announcements import (
     ReleaseAnnouncer,
     ReleaseNote,
@@ -141,17 +142,17 @@ async def test_accepted_message_is_recovered_after_lost_ack(announcer, release, 
         return message
 
     channel.send.side_effect = send
-    write_state = announcer._write_state
+    write_state = json_state.write_atomic
     writes = 0
 
-    def failing_write(state):
+    def failing_write(path, state):
         nonlocal writes
         writes += 1
         if failure == "journal" and writes == 2:
             raise OSError("Не удалось сохранить подтверждение")
-        write_state(state)
+        write_state(path, state)
 
-    with patch.object(announcer, "_write_state", side_effect=failing_write):
+    with patch.object(json_state, "write_atomic", side_effect=failing_write):
         with pytest.raises((TimeoutError, OSError)):
             await announcer.publish(release, channel, bot_id=1)
 
@@ -203,7 +204,7 @@ async def test_corrupt_journal_is_not_treated_as_first_start(announcer, release,
 
 
 async def test_journal_must_be_writable_before_sending(announcer, release, channel):
-    with patch.object(announcer, "_write_state", side_effect=OSError("Диск недоступен")):
+    with patch.object(json_state, "write_atomic", side_effect=OSError("Диск недоступен")):
         with pytest.raises(OSError):
             await announcer.publish(release, channel, bot_id=1)
     channel.send.assert_not_awaited()

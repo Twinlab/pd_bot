@@ -8,7 +8,6 @@ import pytest
 
 from utils.activity_data_manager import ActivityDataManager
 from utils.models import DailyActivity, MonthlyActivity
-from utils.time_utils import moscow_today
 
 
 @pytest.fixture
@@ -26,23 +25,28 @@ class TestActivityDataManagerInit:
         assert manager is not None
 
 
-class TestUpdateActivity:
+class TestAddGameIntervals:
     """Атомарная запись игрового времени на настоящей SQLite."""
 
     async def test_create_and_increment(self, manager, stats_db):
         game = "Tom Clancy's Rainbow Six Siege"
-        await manager.update_activity(123, game, 3600)
-        await manager.update_activity(123, game, 30)
+        day = date(2026, 12, 31)
+        await manager.add_game_intervals({(123, game, day): 3600})
+        await manager.add_game_intervals({(123, game, day): 30})
         row = await DailyActivity.get(discord_user_id=123, game_name=game)
-        assert row.date == moscow_today().isoformat()
+        assert row.date == day.isoformat()
         assert row.seconds_played_today == 3630
 
     async def test_separate_by_player_game_and_day(self, manager, stats_db):
         day = date(2026, 12, 31)
-        await manager.update_activity(123, "Dota 2", 60, target_date=day)
-        await manager.update_activity(123, "CS2", 30, target_date=day)
-        await manager.update_activity(456, "Dota 2", 15, target_date=day)
-        await manager.update_activity(123, "Dota 2", 20, target_date=date(2027, 1, 1))
+        await manager.add_game_intervals(
+            {
+                (123, "Dota 2", day): 60,
+                (123, "CS2", day): 30,
+                (456, "Dota 2", day): 15,
+                (123, "Dota 2", date(2027, 1, 1)): 20,
+            }
+        )
         assert await manager.get_daily_stats(day) == {
             123: {"Dota 2": 60, "CS2": 30},
             456: {"Dota 2": 15},
@@ -51,7 +55,7 @@ class TestUpdateActivity:
 
     @pytest.mark.parametrize("seconds", [0, -100])
     async def test_non_positive_seconds(self, manager, seconds, stats_db):
-        await manager.update_activity(123, "Dota 2", seconds)
+        await manager.add_game_intervals({(123, "Dota 2", date(2026, 8, 1)): seconds})
         assert await DailyActivity.all().count() == 0
 
     async def test_database_error_propagates(self, manager, stats_db):
@@ -59,10 +63,11 @@ class TestUpdateActivity:
             patch.object(stats_db, "execute_query", side_effect=RuntimeError("db unavailable")),
             pytest.raises(RuntimeError, match="db unavailable"),
         ):
-            await manager.update_activity(123, "Dota 2", 3600)
+            await manager.add_game_intervals({(123, "Dota 2", date(2026, 8, 1)): 3600})
 
     async def test_concurrent_increments(self, manager, stats_db):
-        await asyncio.gather(*(manager.update_activity(123, "Dota 2", 60) for _ in range(10)))
+        intervals = {(123, "Dota 2", date(2026, 8, 1)): 60}
+        await asyncio.gather(*(manager.add_game_intervals(intervals) for _ in range(10)))
         assert (await DailyActivity.get(discord_user_id=123)).seconds_played_today == 600
 
 

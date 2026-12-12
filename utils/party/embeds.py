@@ -13,129 +13,39 @@ from utils.ui import colors
 MemberResolver = Callable[[int], discord.Member | discord.User | None]
 
 
-def _format_user(user_id: int, resolver: MemberResolver) -> str:
-    """Формирует упоминание участника, при отсутствии в кэше использует его ID."""
-    member = resolver(user_id)
-    if member is None:
-        return f"<@{user_id}>"
-    return member.mention
-
-
-def _format_section(
-    user_ids: list[int],
+def _roster_blocks(
     party: Party,
     resolver: MemberResolver,
     initiator_emoji: str,
-) -> str:
-    """Выделяет инициатора среди участников списка."""
-    if not user_ids:
-        return "_никого_"
-    lines: list[str] = []
-    for uid in user_ids:
-        mention = _format_user(uid, resolver)
-        if uid == party.initiator_id:
-            lines.append(f"{initiator_emoji} {mention}")
-        else:
-            lines.append(f"• {mention}")
-    return "\n".join(lines)
-
-
-def _section_block(
-    title: str,
-    user_ids: list[int],
-    party: Party,
-    resolver: MemberResolver,
-    initiator_emoji: str,
-) -> str:
-    """Объединяет заголовок и список участников в один текстовый блок."""
-    return f"**{title}**\n{_format_section(user_ids, party, resolver, initiator_emoji)}"
-
-
-def _collecting_blocks(
-    party: Party,
-    resolver: MemberResolver,
-    initiator_emoji: str,
+    *,
+    in_check: bool,
 ) -> list[str]:
-    """Группирует ответы по основному составу, резерву и отказам."""
-    blocks = [
-        _section_block(
-            f"✅ Готовы ({len(party.ready)}/{party.count})",
-            party.ready,
-            party,
-            resolver,
-            initiator_emoji,
-        )
-    ]
-    if party.bench:
-        blocks.append(
-            _section_block(
-                f"🪑 Начинка ({len(party.bench)})", party.bench, party, resolver, initiator_emoji
-            )
-        )
-    if party.declined:
-        blocks.append(
-            _section_block(
-                f"❌ Не пойдут ({len(party.declined)})",
-                party.declined,
-                party,
-                resolver,
-                initiator_emoji,
-            )
-        )
-    return blocks
+    """Показывает основу даже при пустом списке, остальные секции — по наличию."""
+    if in_check:
+        sections = [
+            ("✅ Подтвердили", party.confirmed),
+            ("⏳ Ждём подтверждения", party.pending_confirm),
+            ("🪑 Резерв", party.bench),
+            ("🛑 Не подтвердили", party.not_confirmed),
+        ]
+    else:
+        sections = [("✅ Готовы", party.ready), ("🪑 Начинка", party.bench)]
+    sections.append(("❌ Не пойдут", party.declined))
 
-
-def _ready_check_blocks(
-    party: Party,
-    resolver: MemberResolver,
-    initiator_emoji: str,
-) -> list[str]:
-    """Группирует участников по результатам проверки готовности."""
-    blocks = [
-        _section_block(
-            f"✅ Подтвердили ({len(party.confirmed)}/{party.count})",
-            party.confirmed,
-            party,
-            resolver,
-            initiator_emoji,
-        )
-    ]
-    if party.pending_confirm:
-        blocks.append(
-            _section_block(
-                f"⏳ Ждём подтверждения ({len(party.pending_confirm)})",
-                party.pending_confirm,
-                party,
-                resolver,
-                initiator_emoji,
-            )
-        )
-    if party.bench:
-        blocks.append(
-            _section_block(
-                f"🪑 Резерв ({len(party.bench)})", party.bench, party, resolver, initiator_emoji
-            )
-        )
-    if party.not_confirmed:
-        blocks.append(
-            _section_block(
-                f"🛑 Не подтвердили ({len(party.not_confirmed)})",
-                party.not_confirmed,
-                party,
-                resolver,
-                initiator_emoji,
-            )
-        )
-    if party.declined:
-        blocks.append(
-            _section_block(
-                f"❌ Не пойдут ({len(party.declined)})",
-                party.declined,
-                party,
-                resolver,
-                initiator_emoji,
-            )
-        )
+    blocks = []
+    for index, (title, user_ids) in enumerate(sections):
+        if index and not user_ids:
+            continue
+        count = f"{len(user_ids)}/{party.count}" if index == 0 else str(len(user_ids))
+        lines = [f"**{title} ({count})**"]
+        if not user_ids:
+            lines.append("_никого_")
+        for uid in user_ids:
+            member = resolver(uid)
+            mention = member.mention if member is not None else f"<@{uid}>"
+            marker = initiator_emoji if uid == party.initiator_id else "•"
+            lines.append(f"{marker} {mention}")
+        blocks.append("\n".join(lines))
     return blocks
 
 
@@ -204,12 +114,7 @@ def build_party_container(
 
     container.add_item(discord.ui.Separator())
 
-    blocks = (
-        _ready_check_blocks(party, member_resolver, initiator_emoji)
-        if in_check
-        else _collecting_blocks(party, member_resolver, initiator_emoji)
-    )
-    for block in blocks:
+    for block in _roster_blocks(party, member_resolver, initiator_emoji, in_check=in_check):
         container.add_item(discord.ui.TextDisplay(block))
 
     if party.image_url:
