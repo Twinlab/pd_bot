@@ -91,15 +91,18 @@ class ScheduledDelivery:
         async with self._lock:
             return (await self._load()).activated_at
 
-    async def pending_keys(self, prefix: str) -> list[str]:
-        """Возвращает незавершённые периоды, в том числе после смены даты."""
+    async def pending_keys(self, prefix: str, *, due_key: str | None = None) -> list[str]:
+        """Возвращает незавершённые периоды и наступивший срок, если его ещё нет в журнале."""
         async with self._lock:
             journal = await self._load()
-            return sorted(
+            keys = [
                 key
                 for key, entry in journal.entries.items()
                 if key.startswith(prefix) and len(entry.sent_ids) < len(entry.parts)
-            )
+            ]
+            if due_key is not None and due_key not in journal.entries:
+                keys.append(due_key)
+            return sorted(keys)
 
     async def _reconcile(
         self,
@@ -185,12 +188,14 @@ class ScheduledDelivery:
                 entry.pending_at = None
                 await self._save(journal)
             cutoff = datetime.now(UTC) - timedelta(days=90)
-            journal.entries = {
+            retained = {
                 name: value
                 for name, value in journal.entries.items()
                 if name == key
                 or value.prepared_at >= cutoff
                 or len(value.sent_ids) < len(value.parts)
             }
-            await self._save(journal)
+            if len(retained) < len(journal.entries):
+                journal.entries = retained
+                await self._save(journal)
             return entry.parts

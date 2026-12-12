@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from utils.activity_data_manager import ActivityDataManager
-from utils.models import DailyActivity
+from utils.models import DailyActivity, MonthlyActivity
 from utils.time_utils import moscow_today
 
 
@@ -296,36 +296,6 @@ class TestTransferDailyToMonthly:
             assert result is False
 
 
-class TestGetMonthlyStats:
-    """Тесты метода get_monthly_stats."""
-
-    @pytest.mark.asyncio
-    async def test_get_monthly_stats_success(self, manager):
-        """Тест успешного получения месячной статистики."""
-        mock_activity1 = MagicMock(game_name="Dota 2", total_seconds_in_month=36000)
-        mock_activity2 = MagicMock(game_name="CS:GO", total_seconds_in_month=18000)
-
-        with patch("utils.activity_data_manager.MonthlyActivity.filter") as mock_filter:
-            future = asyncio.Future()
-            future.set_result([mock_activity1, mock_activity2])
-            mock_filter.return_value = future
-
-            result = await manager.get_monthly_stats(123, 2024, 5)
-
-            expected = {"Dota 2": 36000, "CS:GO": 18000}
-            assert result == expected
-
-    @pytest.mark.asyncio
-    async def test_get_monthly_stats_database_error(self, manager):
-        """Тест обработки ошибки базы данных."""
-        with patch(
-            "utils.activity_data_manager.MonthlyActivity.filter",
-            side_effect=Exception("Database error"),
-        ):
-            result = await manager.get_monthly_stats(123, 2024, 5)
-            assert result == {}
-
-
 class TestGetAggregatedMonthlyStats:
     """Тесты метода get_aggregated_monthly_stats."""
 
@@ -363,105 +333,90 @@ class TestGetAggregatedMonthlyStats:
             assert result == {}
 
 
-class TestGetAllTimeStats:
-    """Тесты метода get_all_time_stats."""
+class TestProfileGames:
+    """Сводка игр одного участника на реальных таблицах SQLite."""
 
-    @pytest.mark.asyncio
-    async def test_get_all_time_stats_success(self, manager):
-        """Тест успешного получения статистики за все время."""
-        # Мокаем месячные данные
-        mock_monthly_data = [
-            {"game_name": "Dota 2", "total_seconds": 360000},
-            {"game_name": "CS:GO", "total_seconds": 180000},
-        ]
-
-        # Мокаем дневные данные
-        mock_daily_activity1 = MagicMock(game_name="Dota 2", seconds_played_today=3600)
-        mock_daily_activity2 = MagicMock(game_name="Valorant", seconds_played_today=1800)
-
-        with patch("utils.activity_data_manager.MonthlyActivity.filter") as mock_monthly_filter:
-            # Настройка цепочки вызовов для MonthlyActivity
-            mock_group_by = MagicMock()
-            mock_annotate = MagicMock()
-            # В Tortoise: await Model.filter()...values() возвращает список
-            # Но здесь мы мокаем результат await
-
-            # Сложная цепочка моков для Tortoise ORM query builder
-            # await MonthlyActivity.filter(...).group_by(...).annotate(...).values(...)
-
-            # Проще замокать весь chain
-            mock_values_future = asyncio.Future()
-            mock_values_future.set_result(mock_monthly_data)
-
-            mock_annotate.values.return_value = mock_values_future
-            mock_group_by.annotate.return_value = mock_annotate
-            mock_monthly_filter.return_value.group_by.return_value = mock_group_by
-
-            with patch("utils.activity_data_manager.DailyActivity.filter") as mock_daily_filter:
-                daily_future = asyncio.Future()
-                daily_future.set_result([mock_daily_activity1, mock_daily_activity2])
-                mock_daily_filter.return_value = daily_future
-
-                result = await manager.get_all_time_stats(123)
-
-                expected = {
-                    "Dota 2": 363600,  # 360000 + 3600
-                    "CS:GO": 180000,
-                    "Valorant": 1800,
-                }
-                assert result == expected
-
-    @pytest.mark.asyncio
-    async def test_get_all_time_stats_database_error(self, manager):
-        """Тест обработки ошибки базы данных."""
-        with patch(
-            "utils.activity_data_manager.MonthlyActivity.filter",
-            side_effect=Exception("Database error"),
-        ):
-            result = await manager.get_all_time_stats(123)
-            assert result == {}
-
-
-class TestProfilePeriodQueries:
-    """Тесты агрегатов, используемых интерактивным профилем."""
-
-    @pytest.mark.asyncio
-    async def test_get_daily_stats_by_prefix_sums_games(self, manager):
-        rows = [
-            MagicMock(game_name="Dota 2", seconds_played_today=120),
-            MagicMock(game_name="Dota 2", seconds_played_today=180),
-            MagicMock(game_name="CS2", seconds_played_today=60),
-        ]
-        with patch("utils.activity_data_manager.DailyActivity.filter") as mock_filter:
-            future = asyncio.Future()
-            future.set_result(rows)
-            mock_filter.return_value = future
-
-            result = await manager.get_daily_stats_by_prefix(123, "2026-07")
-
-        assert result == {"Dota 2": 300, "CS2": 60}
-        mock_filter.assert_called_once_with(
-            discord_user_id=123,
-            date__startswith="2026-07",
-            seconds_played_today__gt=0,
+    @pytest.mark.parametrize(
+        ("year", "month", "expected"),
+        [(2026, 5, 360), (2026, None, 480), (None, None, 590)],
+    )
+    async def test_profile_periods(self, manager, stats_db, year, month, expected):
+        for y, m, seconds in [(2026, 5, 300), (2026, 4, 100), (2025, 5, 80)]:
+            await MonthlyActivity.create(
+                discord_user_id=1, year=y, month=m, game_name="A", total_seconds_in_month=seconds
+            )
+        await MonthlyActivity.create(
+            discord_user_id=2, year=2026, month=5, game_name="A", total_seconds_in_month=1000
         )
-
-    @pytest.mark.asyncio
-    async def test_get_yearly_stats_aggregates_months(self, manager):
-        values = [
-            {"game_name": "Dota 2", "total_seconds": 300},
-            {"game_name": "CS2", "total_seconds": 60},
-        ]
-        with patch("utils.activity_data_manager.MonthlyActivity.filter") as mock_filter:
-            future = asyncio.Future()
-            future.set_result(values)
-            mock_filter.return_value.group_by.return_value.annotate.return_value.values.return_value = future
-
-            result = await manager.get_yearly_stats(123, 2026)
-
-        assert result == {"Dota 2": 300, "CS2": 60}
-        mock_filter.assert_called_once_with(
-            discord_user_id=123,
-            year=2026,
-            total_seconds_in_month__gt=0,
+        await MonthlyActivity.create(
+            discord_user_id=1, year=2026, month=5, game_name="B", total_seconds_in_month=240
         )
+        for day, seconds in [
+            ("2026-05-01", 20),
+            ("2026-05-02", 40),
+            ("2026-04-03", 20),
+            ("2025-05-01", 30),
+        ]:
+            await DailyActivity.create(
+                discord_user_id=1, date=day, game_name="A", seconds_played_today=seconds
+            )
+        await DailyActivity.create(
+            discord_user_id=1, date="2026-05-01", game_name="C", seconds_played_today=80
+        )
+        await DailyActivity.create(
+            discord_user_id=2, date="2026-05-01", game_name="C", seconds_played_today=90
+        )
+        await DailyActivity.create(discord_user_id=1, date="2026-05-01", game_name="D")
+        assert await manager.get_profile_games(1, year=year, month=month) == {
+            "A": expected,
+            "B": 240,
+            "C": 80,
+        }
+        assert await manager.get_profile_games(3, year=year, month=month) == {}
+
+    async def test_month_requires_year(self, manager, stats_db):
+        with pytest.raises(ValueError):
+            await manager.get_profile_games(42, month=5)
+
+    @pytest.mark.parametrize("failed", ["monthly_activity", "daily_activity"])
+    async def test_profile_partial_read(self, manager, stats_db, failed):
+        await MonthlyActivity.create(
+            discord_user_id=1, year=2026, month=5, game_name="A", total_seconds_in_month=240
+        )
+        await DailyActivity.create(
+            discord_user_id=1, date="2026-05-01", game_name="B", seconds_played_today=120
+        )
+        query = stats_db.execute_query
+
+        async def fail_one_table(sql, params):
+            if failed in sql:
+                raise RuntimeError("db")
+            return await query(sql, params)
+
+        with patch.object(stats_db, "execute_query", side_effect=fail_one_table):
+            expected = {"B": 120} if failed == "monthly_activity" else {"A": 240}
+            assert await manager.get_profile_games(1, year=2026, month=5) == expected
+            assert await manager.get_profile_games(1, year=2026) == expected
+            assert await manager.get_profile_games(1) == {}
+
+
+async def test_profile_reads_original_sqlite_schema_without_id(manager, stats_db):
+    # На ранних установках игровые таблицы имеют составной первичный ключ.
+    await stats_db.execute_script(
+        '''
+        CREATE TEMP TABLE monthly_activity (
+            discord_user_id INTEGER, game_name TEXT, year INTEGER, month INTEGER,
+            total_seconds_in_month INTEGER,
+            PRIMARY KEY (discord_user_id, game_name, year, month)
+        );
+        CREATE TEMP TABLE daily_activity (
+            discord_user_id INTEGER, game_name TEXT, date TEXT, seconds_played_today INTEGER,
+            PRIMARY KEY (discord_user_id, game_name, date)
+        );
+        INSERT INTO monthly_activity VALUES (1, 'Z', 2026, 12, 100), (1, 'A', 2026, 12, 150);
+        INSERT INTO daily_activity VALUES (1, 'Z', '2026-12-13', 50);
+        '''
+    )
+    games = await manager.get_profile_games(1, year=2026, month=12)
+    assert list(games.items()) == [("Z", 150), ("A", 150)]
+    assert await manager.get_profile_games(1) == games

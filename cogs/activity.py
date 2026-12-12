@@ -265,12 +265,8 @@ class ActivityTracker(commands.Cog):
             self._pending_activity[key] = self._pending_activity.get(key, 0) + seconds
 
     async def _flush_pending_activity(self) -> None:
-        async def save(key: tuple[int, str, date], seconds: int) -> None:
-            uid, game, day = key
-            await self.data_manager.update_activity(uid, game, seconds, target_date=day)
-
         try:
-            await flush_pending(self._pending_activity, save)
+            await flush_pending(self._pending_activity, self.data_manager.add_game_intervals)
         except Exception:
             logger.exception(
                 "Не удалось сохранить игровое время, осталось интервалов для повтора: %s",

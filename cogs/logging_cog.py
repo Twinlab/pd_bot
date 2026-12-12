@@ -144,8 +144,6 @@ class LoggingCog(commands.Cog):
         """Периодически проверяет файл логов на новые записи и отправляет их в Discord."""
         if self.log_channel is None:
             return
-        if not os.path.exists(self.log_file_path):
-            return
         try:
             new_lines, new_position = await asyncio.to_thread(
                 self._read_log_from_position, self.last_read_position
@@ -182,12 +180,17 @@ class LoggingCog(commands.Cog):
         return lines, position
 
     def _read_log_from_position(self, position: int) -> tuple[list[str], int]:
-        """Читает лог-файл с указанной позиции (вызывается в потоке)."""
-        with open(self.log_file_path, encoding="utf-8", errors="ignore") as f:
-            f.seek(position)
-            lines = f.readlines()
-            new_position = f.tell()
-        return lines, new_position
+        """Читает только добавленные байты, а после усечения начинает с начала файла."""
+        try:
+            size = os.path.getsize(self.log_file_path)
+            if size == position or size == 0:
+                return [], size
+            with open(self.log_file_path, encoding="utf-8", errors="ignore") as f:
+                f.seek(position if size > position else 0)
+                lines = f.readlines()
+                return lines, f.tell()
+        except FileNotFoundError:
+            return [], position
 
     def format_json_log(self, log_line: str) -> str:
         """Преобразует JSON-лог в удобочитаемый формат.

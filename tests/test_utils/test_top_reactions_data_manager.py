@@ -1108,3 +1108,58 @@ async def test_moscow_month_boundary_for_wrapped(db, manager, method) -> None:
     result = await getattr(manager, method)("month", 1, year=2026, month=8,
         timezone=MOSCOW_TZ, allowed_channel_ids={10}, strict=True)
     assert [r.author_id for r in result] == [8]
+
+
+async def test_personal_totals_share_filters_and_fallback_with_message_ranking(db, manager):
+    # После фильтрации на первом сообщении остаётся только исторический счётчик.
+    for mid, author, channel, count in [
+        (1, 8, 10, 4),
+        (2, 8, 10, 50),
+        (3, 9, 10, 5),
+        (4, 8, 20, 100),
+        (5, 8, 10, 200),
+        (6, 8, 10, 300),
+        (7, 42, 10, 400),
+        (8, 7, 10, 5),
+    ]:
+        await ReactedMessage.create(
+            message_id=mid,
+            channel_id=channel,
+            author_id=author,
+            content=f"message {mid}",
+            jump_url=f"https://discord.com/channels/1/{channel}/{mid}",
+            posted_at=datetime(2026, 11, 5),
+            historical_reaction_count=count,
+            is_deleted=mid == 6,
+        )
+    for mid, uid, emoji in [(1, 8, "a"), (1, 42, "b"), (2, 3, "a"), (2, 3, "b")]:
+        await manager.add_reactor(message_id=mid, user_id=uid, emoji=emoji)
+    filters = dict(
+        year=2026,
+        month=11,
+        timezone=MOSCOW_TZ,
+        ignore_self_reactions=True,
+        excluded_message_ids={5, 999},
+        excluded_user_ids={42, 43},
+        allowed_channel_ids={10, 11},
+        strict=True,
+    )
+    authors = await manager.get_top_authors("month", 3, **filters)
+    assert [(a.author_id, a.total_reactions, a.message_count) for a in authors] == [
+        (7, 5, 1),
+        (8, 5, 2),
+        (9, 5, 1),
+    ]
+    assert await manager.get_top_authors("month", 1, author_id=8, **filters) == [authors[1]]
+    assert await manager.get_top_authors("month", 1, author_id=42, **filters) == []
+    entries = await manager.get_leaderboard("month", 10, **filters)
+    assert [(e.message_id, e.reactor_count, e.is_historical) for e in entries] == [
+        (3, 5, True),
+        (8, 5, True),
+        (1, 4, True),
+        (2, 1, False),
+    ]
+    assert entries[0].content == "message 3"
+    assert entries[0].jump_url.endswith("/10/3")
+    assert await manager.get_leaderboard("month", 2, **filters) == entries[:2]
+    assert await manager.get_leaderboard("month", 2, author_id=8, **filters) == entries[2:]

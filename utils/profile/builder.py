@@ -160,63 +160,14 @@ class ProfileStatsBuilder:
         self.reactions_manager = reactions_manager or TopReactionsDataManager()
         self.links_manager = links_manager or ProfileAccountsDataManager()
 
-    @staticmethod
-    def _merge_games(*parts: dict[str, int]) -> dict[str, int]:
-        merged: dict[str, int] = {}
-        for part in parts:
-            for game, seconds in part.items():
-                merged[game] = merged.get(game, 0) + seconds
-        return merged
-
-    async def _get_games(self, user_id: int, period: ProfilePeriod) -> dict[str, int]:
-        if period.scope == "month":
-            assert period.year is not None
-            assert period.month is not None
-            monthly, daily = await asyncio.gather(
-                self.activity_manager.get_monthly_stats(user_id, period.year, period.month),
-                self.activity_manager.get_daily_stats_by_prefix(
-                    user_id, f"{period.year}-{period.month:02d}"
-                ),
-            )
-            return self._merge_games(monthly, daily)
-
-        if period.scope == "year":
-            assert period.year is not None
-            yearly, daily = await asyncio.gather(
-                self.activity_manager.get_yearly_stats(user_id, period.year),
-                self.activity_manager.get_daily_stats_by_prefix(user_id, str(period.year)),
-            )
-            return self._merge_games(yearly, daily)
-
-        return await self.activity_manager.get_all_time_stats(user_id)
-
-    async def _get_user_totals(self, period: ProfilePeriod) -> dict[int, UserTotals]:
-        if period.scope == "month":
-            assert period.year is not None
-            assert period.month is not None
-            monthly, daily = await asyncio.gather(
-                self.user_stats_manager.get_monthly_totals(period.year, period.month),
-                self.user_stats_manager.get_daily_totals_by_prefix(
-                    f"{period.year}-{period.month:02d}"
-                ),
-            )
-            return self.user_stats_manager.merge_totals(monthly, daily)
-
-        if period.scope == "year":
-            assert period.year is not None
-            yearly, daily = await asyncio.gather(
-                self.user_stats_manager.get_yearly_totals(period.year),
-                self.user_stats_manager.get_daily_totals_by_prefix(str(period.year)),
-            )
-            return self.user_stats_manager.merge_totals(yearly, daily)
-
-        return await self.user_stats_manager.get_all_time_totals()
-
-    async def _get_reaction_authors(self, period: ProfilePeriod) -> list[AuthorLeaderboardEntry]:
+    async def _get_reaction_authors(
+        self, period: ProfilePeriod, author_id: int | None
+    ) -> list[AuthorLeaderboardEntry]:
         settings = get_settings().top_reactions
         return await self.reactions_manager.get_top_authors(
             period.reaction_period,
-            1000,
+            1 if author_id is not None else 1000,
+            author_id=author_id,
             year=period.year,
             month=period.month,
             excluded_message_ids=set(settings.ignored_message_ids),
@@ -249,11 +200,17 @@ class ProfileStatsBuilder:
         current_game: str | None = None,
     ) -> ProfileStats:
         """Собирает обзор и игровую статистику пользователя."""
+        # Личному профилю на портале не нужны счётчики других участников.
+        only_user = user_id if eligible_user_ids == {user_id} else None
         # Дневная запись может перейти в месячную между двумя чтениями профиля.
         async with in_transaction():
-            games = await self._get_games(user_id, period)
-            user_totals = await self._get_user_totals(period)
-        reaction_authors = await self._get_reaction_authors(period)
+            games = await self.activity_manager.get_profile_games(
+                user_id, year=period.year, month=period.month
+            )
+            user_totals = await self.user_stats_manager.get_profile_totals(
+                year=period.year, month=period.month, user_id=only_user
+            )
+        reaction_authors = await self._get_reaction_authors(period, only_user)
 
         if eligible_user_ids is not None:
             user_totals = {

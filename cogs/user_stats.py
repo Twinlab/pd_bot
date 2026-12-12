@@ -315,12 +315,8 @@ class UserStatsTracker(commands.Cog):
     async def _flush_pending_voice(self) -> bool:
         """Повторяет только незаписанные интервалы под ``_voice_lock``."""
 
-        async def write(key: tuple[int, date], seconds: int) -> None:
-            uid, target_date = key
-            await self.stats_manager.add_voice_seconds(uid, seconds, target_date=target_date)
-
         try:
-            await flush_pending(self._pending_voice, write)
+            await flush_pending(self._pending_voice, self.stats_manager.add_voice_intervals)
         except Exception:
             logger.exception("Не удалось сохранить голос, интервал оставлен для повтора")
             return False

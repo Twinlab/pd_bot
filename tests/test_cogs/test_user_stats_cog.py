@@ -3,7 +3,7 @@
 import asyncio
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import discord
 import pytest
@@ -246,7 +246,7 @@ async def test_queued_voice_interval_splits_moscow_midnight() -> None:
     """Голосовые секунды по обе стороны полуночи записываются в разные даты."""
     tracker = UserStatsTracker.__new__(UserStatsTracker)
     tracker.stats_manager = MagicMock()
-    tracker.stats_manager.add_voice_seconds = AsyncMock()
+    tracker.stats_manager.add_voice_intervals = AsyncMock()
 
     tracker._pending_voice = {}
     tracker._queue_voice_interval(
@@ -256,10 +256,9 @@ async def test_queued_voice_interval_splits_moscow_midnight() -> None:
     )
 
     assert await tracker._flush_pending_voice()
-    assert tracker.stats_manager.add_voice_seconds.await_args_list == [
-        ((123, 2), {"target_date": date(2026, 7, 23)}),
-        ((123, 3), {"target_date": date(2026, 7, 24)}),
-    ]
+    tracker.stats_manager.add_voice_intervals.assert_awaited_once_with(
+        {(123, date(2026, 7, 23)): 2, (123, date(2026, 7, 24)): 3}
+    )
 
 
 @pytest.mark.asyncio
@@ -277,7 +276,7 @@ async def test_flush_active_serializes_concurrent_jobs() -> None:
         write_started.set()
         await allow_write.wait()
 
-    tracker.stats_manager.add_voice_seconds = AsyncMock(side_effect=slow_write)
+    tracker.stats_manager.add_voice_intervals = AsyncMock(side_effect=slow_write)
     first_now = datetime(2026, 8, 20, 12, 0, tzinfo=UTC)
     tracker._disconnected_at = None
     tracker.voice_sessions = {123: _VoiceSession(first_now - timedelta(minutes=2), 1)}
@@ -292,7 +291,9 @@ async def test_flush_active_serializes_concurrent_jobs() -> None:
         allow_write.set()
         await asyncio.gather(first_flush, second_flush)
 
-    tracker.stats_manager.add_voice_seconds.assert_awaited_once()
+    tracker.stats_manager.add_voice_intervals.assert_awaited_once_with(
+        {(123, date(2026, 8, 20)): 120}
+    )
     assert tracker.voice_sessions == {}
 
 
@@ -329,7 +330,7 @@ async def test_closed_voice_session_retries_fixed_duration_after_db_failure() ->
     tracker._disconnected_at = None
     tracker.voice_sessions = {123: _VoiceSession(started, 1)}
     tracker.stats_manager = MagicMock()
-    tracker.stats_manager.add_voice_seconds = AsyncMock(side_effect=[RuntimeError("DB"), None])
+    tracker.stats_manager.add_voice_intervals = AsyncMock(side_effect=[RuntimeError("DB"), None])
 
     with patch("cogs.user_stats.datetime") as clock:
         clock.now.return_value = started + timedelta(minutes=2)
@@ -341,38 +342,42 @@ async def test_closed_voice_session_retries_fixed_duration_after_db_failure() ->
         mock_datetime.now.return_value = started + timedelta(minutes=7)
         assert await tracker._flush_active(restart=True)
 
-    assert [call.args[1] for call in tracker.stats_manager.add_voice_seconds.await_args_list] == [
-        120,
-        120,
-    ]
+    expected = {(123, date(2026, 9, 20)): 120}
+    assert tracker.stats_manager.add_voice_intervals.await_args_list == [call(expected)] * 2
     assert tracker._pending_voice == {}
 
 
-@pytest.mark.asyncio
-async def test_midnight_retry_does_not_repeat_successful_day() -> None:
-    """После частичной записи повторяется только неуспешная часть интервала."""
+@pytest.mark.parametrize("batch_size", [1, 2])
+async def test_midnight_retry_only_repeats_the_failed_batch(batch_size) -> None:
+    """Полночь может попасть и внутрь одного пакета, и на границу двух."""
     tracker = UserStatsTracker.__new__(UserStatsTracker)
     tracker._pending_voice = {}
     tracker._voice_lock = asyncio.Lock()
     tracker._disconnected_at = None
     tracker.voice_sessions = {123: _VoiceSession(datetime(2026, 9, 20, 20, 59, 30, tzinfo=UTC), 1)}
     tracker.stats_manager = MagicMock()
-    tracker.stats_manager.add_voice_seconds = AsyncMock(
-        side_effect=[None, RuntimeError("DB"), None]
+    first = {(123, date(2026, 9, 20)): 30}
+    second = {(123, date(2026, 9, 21)): 30}
+    failed = second if batch_size == 1 else first | second
+    tracker.stats_manager.add_voice_intervals = AsyncMock(
+        side_effect=([None] if batch_size == 1 else []) + [RuntimeError("DB"), None]
     )
 
-    with patch("cogs.user_stats.datetime") as clock:
+    with (
+        patch("utils.activity.pending._BATCH_SIZE", batch_size),
+        patch("cogs.user_stats.datetime") as clock,
+    ):
         clock.now.return_value = datetime(2026, 9, 20, 21, 0, 30, tzinfo=UTC)
         assert not await tracker._flush_active(restart=False)
-    assert tracker.voice_sessions == {}
-    assert tracker._pending_voice == {(123, date(2026, 9, 21)): 30}
-    assert await tracker._flush_active(restart=True)
+        assert tracker.voice_sessions == {}
+        assert tracker._pending_voice == failed
+        assert await tracker._flush_active(restart=True)
+        assert await tracker._flush_active(restart=True)
 
-    assert tracker.stats_manager.add_voice_seconds.await_args_list == [
-        ((123, 30), {"target_date": date(2026, 9, 20)}),
-        ((123, 30), {"target_date": date(2026, 9, 21)}),
-        ((123, 30), {"target_date": date(2026, 9, 21)}),
-    ]
+    confirmed = [call(first)] if batch_size == 1 else []
+    assert (
+        tracker.stats_manager.add_voice_intervals.await_args_list == confirmed + [call(failed)] * 2
+    )
     assert tracker._pending_voice == {}
 
 
@@ -388,7 +393,7 @@ async def test_active_voice_retry_preserves_elapsed_time_once() -> None:
     tracker._disconnected_at = None
     tracker.voice_sessions = {123: _VoiceSession(started, 1)}
     tracker.stats_manager = MagicMock()
-    tracker.stats_manager.add_voice_seconds = AsyncMock(side_effect=[RuntimeError("DB"), None])
+    tracker.stats_manager.add_voice_intervals = AsyncMock(side_effect=[RuntimeError("DB"), None])
 
     with (
         patch("cogs.user_stats.datetime") as mock_datetime,
@@ -400,7 +405,10 @@ async def test_active_voice_retry_preserves_elapsed_time_once() -> None:
         mock_datetime.now.return_value = started + timedelta(minutes=5)
         assert await tracker._flush_active(restart=True)
 
-    assert tracker.stats_manager.add_voice_seconds.await_args.args == (123, 300)
+    assert tracker.stats_manager.add_voice_intervals.await_args_list == [
+        call({(123, started.date()): 120}),
+        call({(123, started.date()): 300}),
+    ]
     assert tracker._pending_voice == {}
 
 
@@ -412,7 +420,7 @@ async def test_daily_transfer_waits_for_pending_voice() -> None:
     tracker._voice_lock = asyncio.Lock()
     tracker.voice_sessions = {}
     tracker.stats_manager = MagicMock()
-    tracker.stats_manager.add_voice_seconds = AsyncMock(side_effect=RuntimeError("DB"))
+    tracker.stats_manager.add_voice_intervals = AsyncMock(side_effect=RuntimeError("DB"))
     tracker.stats_manager.transfer_daily_to_monthly = AsyncMock()
 
     await UserStatsTracker.daily_transfer.coro(tracker)
@@ -557,15 +565,16 @@ def voice_tracker():
     with patch("discord.ext.tasks.Loop.start"), patch("cogs.user_stats.datetime") as clock:
         clock.now.return_value = _START
         tracker = UserStatsTracker(bot)
-        tracker.stats_manager.add_voice_seconds = AsyncMock()
+        tracker.stats_manager.add_voice_intervals = AsyncMock()
         yield tracker, clock, members
 
 
 def _seconds(tracker, uid: int) -> int:
     return sum(
-        item.args[1]
-        for item in tracker.stats_manager.add_voice_seconds.await_args_list
-        if item.args[0] == uid
+        seconds
+        for item in tracker.stats_manager.add_voice_intervals.await_args_list
+        for (user_id, _), seconds in item.args[0].items()
+        if user_id == uid
     )
 
 
@@ -604,18 +613,22 @@ async def test_short_midnight_prefix_is_counted_when_the_session_qualifies(voice
     tracker.stats_manager.transfer_daily_to_monthly = AsyncMock(return_value=True)
     with patch("cogs.user_stats.moscow_today", return_value=date(2027, 1, 1)):
         await UserStatsTracker.daily_transfer.coro(tracker)
-    tracker.stats_manager.add_voice_seconds.assert_not_awaited()
+    tracker.stats_manager.add_voice_intervals.assert_not_awaited()
     clock.now.return_value = midnight + timedelta(seconds=20)
     assert await tracker._flush_active(restart=True)
     clock.now.return_value += timedelta(seconds=5)
     assert await tracker._flush_active(restart=False)
-    for uid in (1, 2):
-        calls = tracker.stats_manager.add_voice_seconds.await_args_list
-        assert [(c.kwargs["target_date"], c.args[1]) for c in calls if c.args[0] == uid] == [
-            (date(2026, 12, 31), 40),
-            (date(2027, 1, 1), 20),
-            (date(2027, 1, 1), 5),
-        ]
+    assert tracker.stats_manager.add_voice_intervals.await_args_list == [
+        call(
+            {
+                (1, date(2026, 12, 31)): 40,
+                (1, date(2027, 1, 1)): 20,
+                (2, date(2026, 12, 31)): 40,
+                (2, date(2027, 1, 1)): 20,
+            }
+        ),
+        call({(1, date(2027, 1, 1)): 5, (2, date(2027, 1, 1)): 5}),
+    ]
 
 
 async def test_move_rechecks_both_channels_without_splitting_active_member(voice_tracker):
@@ -777,7 +790,7 @@ async def test_cancelled_periodic_write_is_not_replayed_at_shutdown(voice_tracke
         started.set()
         await release.wait()
 
-    tracker.stats_manager.add_voice_seconds.side_effect = store
+    tracker.stats_manager.add_voice_intervals.side_effect = store
     clock.now.return_value += timedelta(seconds=300)
     flush = asyncio.create_task(tracker._flush_active(restart=True))
     await started.wait()
@@ -789,6 +802,10 @@ async def test_cancelled_periodic_write_is_not_replayed_at_shutdown(voice_tracke
     with pytest.raises(asyncio.CancelledError):
         await flush
     assert await final
+    assert tracker.stats_manager.add_voice_intervals.await_args_list == [
+        call({(uid, _START.date()): 300 for uid in (1, 2)}),
+        call({(uid, _START.date()): 10 for uid in (1, 2)}),
+    ]
     assert [_seconds(tracker, uid) for uid in (1, 2)] == [310, 310]
     assert not tracker._pending_voice
 

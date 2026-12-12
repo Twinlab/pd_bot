@@ -336,15 +336,15 @@ async def run_automatic_daily_report(
         # Отправленный снимок неизменяем. Дождёмся записи хвостов за вчера перед его фиксацией.
         if not cog_instance.reports_ready:
             return
-        pending = await delivery.pending_keys("daily:") if delivery else []
-        dates = sorted(
-            {
-                yesterday,
-                *await manager.get_pending_daily_dates(today),
-                *(date.fromisoformat(key.removeprefix("daily:")) for key in pending),
-            }
-        )
-        for target in dates:
+        # Поздние записи за уже опубликованный день всё равно должны попасть в архив.
+        dates = set(await manager.get_pending_daily_dates(today))
+        if delivery:
+            due_key = f"daily:{yesterday}" if yesterday >= first_day else None
+            pending = await delivery.pending_keys("daily:", due_key=due_key)
+            dates.update(date.fromisoformat(key.removeprefix("daily:")) for key in pending)
+        else:
+            dates.add(yesterday)
+        for target in sorted(dates):
             if not cog_instance.reports_ready:
                 return
             if target >= first_day:
@@ -367,15 +367,14 @@ async def run_automatic_monthly_report(cog_instance: "ActivityTracker") -> None:
         due = now.replace(day=1, hour=12, minute=0, second=0, microsecond=0)
         delivery = getattr(cog_instance, "report_delivery", None)
         periods: set[tuple[int, int]] = set()
+        previous = now.date().replace(day=1) - timedelta(days=1)
         if delivery:
-            for key in await delivery.pending_keys("monthly:"):
+            due_now = (await delivery.activation_time()) <= due <= now
+            due_key = f"monthly:{previous:%Y-%m}" if due_now else None
+            for key in await delivery.pending_keys("monthly:", due_key=due_key):
                 period = date.fromisoformat(key.removeprefix("monthly:") + "-01")
                 periods.add((period.year, period.month))
-            due_now = (await delivery.activation_time()) <= due <= now
-        else:
-            due_now = now.day == 1
-        if due_now:
-            previous = now.date().replace(day=1) - timedelta(days=1)
+        elif now.day == 1:
             periods.add((previous.year, previous.month))
         for year, month in sorted(periods):
             if not cog_instance.reports_ready:

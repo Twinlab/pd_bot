@@ -3,6 +3,7 @@
 import asyncio
 import gc
 import logging
+import weakref
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
@@ -11,6 +12,7 @@ from utils.game_api import (
     GameApiClient,
     NonRetryable,
     RateLimited,
+    SharedRequests,
     get_cached_response,
     parse_retry_after,
     prune_expired_cache,
@@ -80,6 +82,87 @@ async def test_same_key_waits_for_the_first_result(client):
     assert calls == ["fetch"]
     gc.collect()
     assert "match" not in client._locks
+
+
+async def test_failed_attempt_releases_partial_data_without_collect():
+    class Payload:
+        pass
+
+    partial = None
+
+    async def download():
+        nonlocal partial
+        buffer = Payload()
+        partial = weakref.ref(buffer)
+        raise TimeoutError()
+
+    requests = SharedRequests[bytes]()
+    try:
+        await requests.run("image", download)
+    except TimeoutError:
+        pass
+    assert partial is not None and partial() is None
+
+
+async def test_cold_key_uses_one_read(client):
+    with patch("utils.game_api.get_cached_response", return_value=None) as read:
+        result = await client.cached("match", AsyncMock(return_value={"id": 2}))
+    read.assert_awaited_once_with("match")
+    assert result == {"id": 2}
+
+
+async def test_cancelled_owner_releases_key_for_next_request(client):
+    started = asyncio.Event()
+
+    async def slow():
+        started.set()
+        await asyncio.Event().wait()
+
+    with patch("utils.game_api.get_cached_response", return_value=None):
+        first = asyncio.create_task(client.cached("match", slow))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        next_request = AsyncMock(return_value={"id": 2})
+        second = asyncio.create_task(client.cached("match", next_request))
+        await asyncio.sleep(0)
+        next_request.assert_not_awaited()
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert await asyncio.wait_for(second, timeout=2) == {"id": 2}
+
+
+@pytest.mark.parametrize("share_attempt", [False, True])
+async def test_waiter_does_not_reopen_session_after_close(client, share_attempt):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def request():
+        await client.get_session()
+        started.set()
+        await release.wait()
+        return None
+
+    with (
+        patch("utils.game_api.get_cached_response", return_value=None),
+        patch("utils.game_api.aiohttp.ClientSession") as factory,
+    ):
+        factory.return_value = MagicMock(closed=False, close=AsyncMock())
+        first = asyncio.create_task(client.cached("item", request, share_attempt=share_attempt))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        second = asyncio.create_task(client.cached("item", request, share_attempt=share_attempt))
+        await asyncio.sleep(0)
+        await client.close()
+        if share_attempt:
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+        else:
+            release.set()
+            assert await first is None
+        assert await asyncio.wait_for(second, timeout=2) is None
+        factory.assert_called_once()
+        factory.return_value.close.assert_awaited_once()
+        assert client._session is None
 
 
 async def test_no_cache_key_skips_sqlite(client):

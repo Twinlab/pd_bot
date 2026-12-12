@@ -6,7 +6,6 @@ from datetime import date
 
 from tortoise import Tortoise
 from tortoise.expressions import F
-from tortoise.functions import Sum
 
 from .models import DailyActivity, MonthlyActivity
 from .time_utils import moscow_today
@@ -37,30 +36,31 @@ class ActivityDataManager:
             elapsed_seconds: Количество секунд, проведенных в игре.
             target_date: Дата, к которой относится интервал. По умолчанию текущая.
         """
-        if elapsed_seconds <= 0:
+        if elapsed_seconds > 0:
+            await self.add_game_intervals(
+                {(user_id, game_name, target_date or moscow_today()): elapsed_seconds}
+            )
+
+    async def add_game_intervals(self, intervals: dict[tuple[int, str, date], int]) -> None:
+        """Одним запросом прибавляет завершённые игровые интервалы из очереди."""
+        rows = [
+            (uid, game, day.isoformat(), seconds)
+            for (uid, game, day), seconds in intervals.items()
+            if seconds > 0
+        ]
+        if not rows:
             return
 
-        target_date_str = (target_date or moscow_today()).isoformat()
-
-        try:
-            # Между отдельными INSERT и повторным UPDATE строка может уйти в архив.
-            await Tortoise.get_connection("default").execute_query(
-                """
-                INSERT INTO daily_activity (discord_user_id, game_name, date, seconds_played_today)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(discord_user_id, game_name, date) DO UPDATE SET
-                    seconds_played_today = seconds_played_today + excluded.seconds_played_today
-                """,
-                [user_id, game_name, target_date_str, elapsed_seconds],
-            )
-
-            logger.debug(
-                f"Обновлена дневная активность в БД для {user_id} - {game_name} "
-                f"({target_date_str}): +{elapsed_seconds} сек."
-            )
-        except Exception as e:
-            logger.error(f"Ошибка при обновлении daily_activity в БД: {e}", exc_info=True)
-            raise
+        values = ", ".join(["(?, ?, ?, ?)"] * len(rows))
+        await Tortoise.get_connection("default").execute_query(
+            f"""
+            INSERT INTO daily_activity (discord_user_id, game_name, date, seconds_played_today)
+            VALUES {values}
+            ON CONFLICT(discord_user_id, game_name, date) DO UPDATE SET
+                seconds_played_today = seconds_played_today + excluded.seconds_played_today
+            """,
+            [value for row in rows for value in row],
+        )
 
     async def get_daily_stats(
         self, target_date: date, *, strict: bool = False
@@ -198,28 +198,62 @@ class ActivityDataManager:
             )
             return False
 
-    async def get_monthly_stats(self, user_id: int, year: int, month: int) -> dict[str, int]:
-        """Возвращает игровое время из месячной таблицы в секундах по играм."""
-        user_stats: dict[str, int] = {}
+    async def get_profile_games(
+        self, user_id: int, *, year: int | None = None, month: int | None = None
+    ) -> dict[str, int]:
+        """Суммирует игры участника за месяц, год или всё время, включая дневные строки."""
+        if month is not None and year is None:
+            raise ValueError("Для выбора месяца нужен год")
+
+        where = "discord_user_id = ? AND total_seconds_in_month > 0"
+        params = [user_id]
+        if year is not None:
+            where += " AND year = ?"
+            params.append(year)
+        if month is not None:
+            where += " AND month = ?"
+            params.append(month)
+
+        # В старой SQLite нет столбца id. При равном времени сохраняем порядок вставки.
+        if month is not None:
+            archive = f"""
+                SELECT game_name, total_seconds_in_month
+                FROM monthly_activity WHERE {where} ORDER BY rowid
+            """
+        else:
+            archive = f"""
+                SELECT game_name, SUM(total_seconds_in_month)
+                FROM monthly_activity WHERE {where} GROUP BY game_name ORDER BY game_name
+            """
+        games: dict[str, int] = {}
         try:
-            activities = await MonthlyActivity.filter(
-                discord_user_id=user_id, year=year, month=month, total_seconds_in_month__gt=0
-            )
+            _, rows = await Tortoise.get_connection("default").execute_query(archive, params)
+            games = dict(rows)
+        except Exception:
+            logger.exception("Не удалось прочитать игровые итоги профиля %s", user_id)
+            if year is None:
+                return {}
 
-            for activity in activities:
-                user_stats[activity.game_name] = activity.total_seconds_in_month
-
-            logger.debug(
-                f"Загружена месячная статистика для {user_id} за {year}-{month:02d}: "
-                f"{len(user_stats)} игр."
+        prefix = "" if year is None else str(year)
+        if month is not None:
+            prefix += f"-{month:02d}"
+        try:
+            _, rows = await Tortoise.get_connection("default").execute_query(
+                """
+                SELECT game_name, SUM(seconds_played_today)
+                FROM daily_activity
+                WHERE discord_user_id = ? AND seconds_played_today > 0 AND date LIKE ?
+                GROUP BY game_name ORDER BY game_name
+                """,
+                [user_id, prefix + "%"],
             )
-            return user_stats
-        except Exception as e:
-            logger.error(
-                f"Ошибка при получении monthly_stats из БД для {user_id} ({year}-{month:02d}): {e}",
-                exc_info=True,
-            )
-            return {}
+            for game, seconds in rows:
+                games[game] = games.get(game, 0) + seconds
+        except Exception:
+            logger.exception("Не удалось прочитать дневное время игр профиля %s", user_id)
+            if year is None:
+                return {}
+        return games
 
     async def get_aggregated_monthly_stats(
         self, year: int, month: int, *, strict: bool = False, include_pending: bool = False
@@ -269,81 +303,4 @@ class ActivityDataManager:
             )
             if strict:
                 raise
-            return {}
-
-    async def get_daily_stats_by_prefix(self, user_id: int, prefix: str) -> dict[str, int]:
-        """Суммирует неперенесённую игровую статистику пользователя по префиксу даты.
-
-        Args:
-            user_id: ID пользователя Discord.
-            prefix: Префикс даты ``YYYY`` или ``YYYY-MM``.
-
-        Returns:
-            Словарь ``{game_name: seconds}``.
-        """
-        user_stats: dict[str, int] = defaultdict(int)
-        try:
-            rows = await DailyActivity.filter(
-                discord_user_id=user_id,
-                date__startswith=prefix,
-                seconds_played_today__gt=0,
-            )
-            for row in rows:
-                user_stats[row.game_name] += row.seconds_played_today
-        except Exception as e:
-            logger.error(
-                f"Ошибка get_daily_stats_by_prefix для {user_id} ({prefix}): {e}",
-                exc_info=True,
-            )
-        return dict(user_stats)
-
-    async def get_yearly_stats(self, user_id: int, year: int) -> dict[str, int]:
-        """Возвращает перенесённую игровую статистику пользователя за год."""
-        user_stats: dict[str, int] = defaultdict(int)
-        try:
-            rows = (
-                await MonthlyActivity.filter(
-                    discord_user_id=user_id,
-                    year=year,
-                    total_seconds_in_month__gt=0,
-                )
-                .group_by("game_name")
-                .annotate(total_seconds=Sum("total_seconds_in_month"))
-                .values("game_name", "total_seconds")
-            )
-            for row in rows:
-                user_stats[row["game_name"]] += row["total_seconds"] or 0
-        except Exception as e:
-            logger.error(f"Ошибка get_yearly_stats для {user_id} ({year}): {e}", exc_info=True)
-        return dict(user_stats)
-
-    async def get_all_time_stats(self, user_id: int) -> dict[str, int]:
-        """Суммирует игровое время пользователя за весь период, включая дневные записи."""
-        user_stats: dict[str, int] = defaultdict(int)
-        try:
-            monthly_sums = (
-                await MonthlyActivity.filter(discord_user_id=user_id, total_seconds_in_month__gt=0)
-                .group_by("game_name")
-                .annotate(total_seconds=Sum("total_seconds_in_month"))
-                .values("game_name", "total_seconds")
-            )
-
-            for entry in monthly_sums:
-                user_stats[entry["game_name"]] += entry["total_seconds"]
-
-            # Неперенесённые дневные строки не пересекаются с monthly_activity:
-            # после успешной архивации они удаляются в той же транзакции.
-            daily_activities = await DailyActivity.filter(
-                discord_user_id=user_id, seconds_played_today__gt=0
-            )
-
-            for activity in daily_activities:
-                user_stats[activity.game_name] += activity.seconds_played_today
-
-            logger.debug(f"Загружена статистика за все время для {user_id}: {len(user_stats)} игр.")
-            return dict(user_stats)
-        except Exception as e:
-            logger.error(
-                f"Ошибка при получении all_time_stats из БД для {user_id}: {e}", exc_info=True
-            )
             return {}

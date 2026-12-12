@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from typing import Any, cast
 from weakref import WeakValueDictionary
 
@@ -94,6 +95,40 @@ def parse_retry_after(value: str | None) -> float:
     return max(0.0, min(seconds, _MAX_RETRY_AFTER_SECONDS))
 
 
+@dataclass(slots=True, weakref_slot=True)
+class _Attempt[T]:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    value: T | None = None
+    error: Exception | None = None
+
+
+class SharedRequests[T]:
+    """Объединяет только одновременные обращения без хранения результатов между ними."""
+
+    def __init__(self) -> None:
+        self._active: WeakValueDictionary[str, _Attempt[T]] = WeakValueDictionary()
+
+    async def run(self, key: str, fetch: Callable[[], Awaitable[T | None]]) -> T | None:
+        """Делит результат одной попытки между ожидающими, даже если она не удалась."""
+        attempt = self._active.setdefault(key, _Attempt())
+        async with attempt.lock:
+            if self._active.get(key) is attempt:
+                # После отмены владельца продолжит следующий ожидающий. Без ожидающих
+                # слабая ссылка освободит ключ, отдельная фоновая задача не нужна.
+                try:
+                    attempt.value = await fetch()
+                except Exception as exc:
+                    attempt.error = exc
+                del self._active[key]
+        if attempt.error is not None:
+            try:
+                raise attempt.error
+            finally:
+                # Иначе traceback удерживает через attempt буфер недокачанной картинки до GC.
+                del attempt
+        return attempt.value
+
+
 class GameApiClient:
     """Управляет отдельной HTTP-сессией и блокировками одного игрового сервиса."""
 
@@ -101,6 +136,8 @@ class GameApiClient:
         self._logger = service_logger
         self._session: aiohttp.ClientSession | None = None
         self._session_lock = asyncio.Lock()
+        self._generation = 0
+        self._shared = SharedRequests[dict[str, Any]]()
         self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     async def get_session(self) -> aiohttp.ClientSession:
@@ -116,28 +153,36 @@ class GameApiClient:
 
     async def close(self) -> None:
         """Закрывает соединения этого сервиса."""
-        if self._session is not None and not self._session.closed:
-            await self._session.close()
-        self._session = None
+        self._generation += 1
+        session, self._session = self._session, None
+        if session is not None and not session.closed:
+            await session.close()
 
-    async def cached(self, key: str | None, request: Request) -> Response:
+    async def cached(
+        self, key: str | None, request: Request, *, share_attempt: bool = False
+    ) -> Response:
         """Проверяет кэш и сериализует запросы по одному ключу.
 
-        Сервис сам решает, какой результат сохранять и на какой срок.
+        По умолчанию после сбоя каждый ожидающий может повторить запрос.
+        При share_attempt все ожидающие получают один результат, в том числе ошибку.
+        Сервис сам решает, какие данные сохранять и на какой срок.
         """
         if key is None:
             return await request()
-        cached = await get_cached_response(key)
-        if cached is not None:
-            return cached
+        generation = self._generation
 
-        # Слабая ссылка освобождает ключ, когда больше никто не держит блокировку.
-        lock = self._locks.setdefault(key, asyncio.Lock())
-        async with lock:
+        async def load() -> Response:
             cached = await get_cached_response(key)
-            if cached is not None:
+            # За время ожидания ключа или SQLite бот мог уже закрыть HTTP-клиент.
+            if cached is not None or generation != self._generation:
                 return cached
             return await request()
+
+        if share_attempt:
+            return await self._shared.run(key, load)
+        lock = self._locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            return await load()
 
     async def with_retry(self, request: Request, max_retries: int) -> Response:
         """Повторяет временные сбои с удвоением задержки, а для 429 учитывает Retry-After."""

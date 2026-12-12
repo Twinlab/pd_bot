@@ -1,5 +1,6 @@
 """Тесты для модуля dota_api."""
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -14,6 +15,7 @@ from utils.dota_api import (
     query_api_with_retry,
 )
 from utils.game_api import GameApiClient
+from utils.models import APICache
 
 
 class TestDotaAPI:
@@ -121,10 +123,53 @@ class TestDotaAPI:
     async def test_fetch_items_data_cached(self):
         """Тест получения предметов из кэша."""
         cached_data = {"1": {"name": "blink"}}
-        with patch("utils.dota_api.get_cached_response", new_callable=AsyncMock) as mock_get_cache:
+        with patch("utils.game_api.get_cached_response", new_callable=AsyncMock) as mock_get_cache:
             mock_get_cache.return_value = cached_data
             result = await fetch_items_data("url", {})
             assert result == {1: {"name": "blink"}}
+
+    async def test_simultaneous_cards_fetch_items_once(self, stats_db):
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def query(*args):
+            started.set()
+            await release.wait()
+            return {"constants": {"items": [{"id": 1, "name": "item_blink"}]}}
+
+        with patch("utils.dota_api.query_api", side_effect=query) as request:
+            tasks = [asyncio.create_task(fetch_items_data("url", {})) for _ in range(8)]
+            await asyncio.wait_for(started.wait(), timeout=2)
+            release.set()
+            data = await asyncio.wait_for(asyncio.gather(*tasks), timeout=3)
+        request.assert_awaited_once()
+        expected = {1: {"name": "item_blink", "displayName": "", "image": ""}}
+        assert data == [expected] * 8
+        data[0][1]["name"] = "changed"
+        assert data[1] == expected
+        entry = await APICache.get(key="dota_items")
+        assert entry.data == {"1": expected[1]}
+        assert entry.ttl == 3000
+
+    async def test_parallel_items_rate_limit_is_shared_and_retried_later(self, stats_db):
+        valid = {"constants": {"items": [{"id": 2, "name": "item_boots"}]}}
+        with patch("utils.dota_api.query_api", side_effect=[StratzRateLimited(5), valid]) as query:
+            results = await asyncio.gather(
+                *(fetch_items_data("url", {}) for _ in range(8)), return_exceptions=True
+            )
+            assert all(isinstance(exc, StratzRateLimited) for exc in results)
+            query.assert_awaited_once()
+            assert (await fetch_items_data("url", {}))[2]["name"] == "item_boots"
+        assert query.await_count == 2
+
+    @pytest.mark.parametrize("failure", [None, {"invalid": True}])
+    async def test_item_failure_is_not_cached(self, stats_db, failure):
+        valid = {"constants": {"items": [{"id": 2, "name": "item_boots"}]}}
+        with patch("utils.dota_api.query_api", side_effect=[failure, valid]) as request:
+            assert await fetch_items_data("url", {}) == {}
+            assert not await APICache.exists(key="dota_items")
+            assert (await fetch_items_data("url", {}))[2]["name"] == "item_boots"
+        assert request.await_count == 2
 
     @pytest.mark.asyncio
     async def test_query_api_raises_rate_limited(self):

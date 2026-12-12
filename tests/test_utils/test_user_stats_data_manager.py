@@ -1,27 +1,13 @@
 """Тесты менеджера статистики сообщений/голоса."""
 
 from datetime import date
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from utils.models import DailyUserStats
+from utils.models import DailyUserStats, MonthlyUserStats
 from utils.time_utils import moscow_today
 from utils.user_stats_data_manager import UserStatsDataManager, UserTotals
-
-
-class _AwaitableRows:
-    """Имитация Tortoise queryset: возвращает список строк при ``await``."""
-
-    def __init__(self, rows: list[object]) -> None:
-        self._rows = rows
-
-    def __await__(self):
-        async def _coro() -> list[object]:
-            return self._rows
-
-        return _coro().__await__()
 
 
 @pytest.fixture
@@ -111,79 +97,58 @@ class TestPendingDailyDates:
             assert await manager.get_pending_daily_dates(date(2026, 8, 20)) == []
 
 
-class TestMonthlyTotals:
-    """Сводка профиля исключает пустые строки и сохраняет оба вида активности."""
+class TestProfileTotals:
+    """Чтение личных счётчиков и рейтинга в одном периоде."""
 
-    async def test_monthly_totals(self, manager):
-        rows = [
-            SimpleNamespace(discord_user_id=1, messages=10, voice_seconds=120),
-            SimpleNamespace(discord_user_id=2, messages=0, voice_seconds=80),
-            SimpleNamespace(discord_user_id=3, messages=0, voice_seconds=0),
-        ]
-        with patch(
-            "utils.user_stats_data_manager.MonthlyUserStats.filter",
-            return_value=_AwaitableRows(rows),
-        ) as query:
-            totals = await manager.get_monthly_totals(2026, 5)
-        query.assert_called_once_with(year=2026, month=5)
-        assert totals == {1: UserTotals(1, 10, 120), 2: UserTotals(2, 0, 80)}
-
-    async def test_no_data_returns_empty_mapping(self, manager):
-        with patch(
-            "utils.user_stats_data_manager.MonthlyUserStats.filter",
-            return_value=_AwaitableRows([]),
-        ):
-            assert await manager.get_monthly_totals(2026, 5) == {}
-
-
-class TestAllTimeTotals:
-    """Тесты полного периода профиля."""
-
-    @pytest.mark.asyncio
-    async def test_merges_monthly_and_untransferred_daily_rows(self, manager):
-        monthly_query = MagicMock()
-        monthly_query.group_by.return_value.annotate.return_value.values.return_value = (
-            _AwaitableRows(
-                [
-                    {
-                        "discord_user_id": 1,
-                        "total_messages": 10,
-                        "total_voice": 100,
-                    }
-                ]
-            )
+    @pytest.mark.parametrize(
+        ("year", "month", "messages", "voice"),
+        [(2026, 5, 15, 150), (2026, None, 17, 290), (None, None, 19, 360)],
+    )
+    async def test_profile_periods(self, manager, stats_db, year, month, messages, voice):
+        await MonthlyUserStats.create(
+            discord_user_id=1, year=2026, month=5, messages=10, voice_seconds=100
         )
-        daily_query = MagicMock()
-        daily_query.group_by.return_value.annotate.return_value.values.return_value = (
-            _AwaitableRows(
-                [
-                    {
-                        "discord_user_id": 1,
-                        "total_messages": 5,
-                        "total_voice": 50,
-                    },
-                    {
-                        "discord_user_id": 2,
-                        "total_messages": 2,
-                        "total_voice": 0,
-                    },
-                ]
-            )
+        await MonthlyUserStats.create(
+            discord_user_id=1, year=2026, month=4, messages=2, voice_seconds=120
         )
+        await MonthlyUserStats.create(discord_user_id=1, year=2025, month=5, messages=2)
+        await MonthlyUserStats.create(discord_user_id=3, year=2026, month=5)
+        await DailyUserStats.create(discord_user_id=1, date="2026-05-01", messages=5)
+        await DailyUserStats.create(discord_user_id=1, date="2026-05-02", voice_seconds=50)
+        await DailyUserStats.create(discord_user_id=1, date="2026-04-04", voice_seconds=20)
+        await DailyUserStats.create(discord_user_id=1, date="2025-05-04", voice_seconds=70)
+        await DailyUserStats.create(discord_user_id=2, date="2026-05-03", voice_seconds=80)
+        await DailyUserStats.create(discord_user_id=4, date="2026-05-03")
 
-        with (
-            patch(
-                "utils.user_stats_data_manager.MonthlyUserStats.all",
-                return_value=monthly_query,
-            ),
-            patch(
-                "utils.user_stats_data_manager.DailyUserStats.all",
-                return_value=daily_query,
-            ),
-        ):
-            totals = await manager.get_all_time_totals()
-
-        assert totals == {
-            1: UserTotals(1, 15, 150),
-            2: UserTotals(2, 2, 0),
+        expected = UserTotals(1, messages, voice)
+        assert await manager.get_profile_totals(year=year, month=month) == {
+            1: expected,
+            2: UserTotals(2, 0, 80),
         }
+        assert await manager.get_profile_totals(year=year, month=month, user_id=1) == {
+            1: expected,
+        }
+        assert await manager.get_profile_totals(year=year, month=month, user_id=3) == {}
+
+    async def test_profile_totals_empty_and_missing_year(self, manager, stats_db):
+        assert await manager.get_profile_totals(year=2026, month=5) == {}
+        with pytest.raises(ValueError):
+            await manager.get_profile_totals(month=5)
+
+    @pytest.mark.parametrize("failed", ["monthly_user_stats", "daily_user_stats"])
+    async def test_profile_partial_read(self, manager, stats_db, failed):
+        await MonthlyUserStats.create(discord_user_id=1, year=2026, month=5, messages=2)
+        await DailyUserStats.create(discord_user_id=1, date="2026-05-01", messages=3)
+        query = stats_db.execute_query
+
+        async def fail_one_table(sql, params):
+            if failed in sql:
+                raise RuntimeError("db")
+            return await query(sql, params)
+
+        with patch.object(stats_db, "execute_query", side_effect=fail_one_table):
+            expected = 3 if failed == "monthly_user_stats" else 2
+            assert await manager.get_profile_totals(year=2026) == {1: UserTotals(1, expected, 0)}
+            assert await manager.get_profile_totals() == (
+                {} if failed == "monthly_user_stats" else {1: UserTotals(1, 2, 0)}
+            )

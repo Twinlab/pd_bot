@@ -3,8 +3,6 @@
 import asyncio
 import json
 import logging
-import os
-from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, mock_open, patch
 
 import discord
@@ -288,20 +286,81 @@ class TestTailLogFileTask:
         await logging_cog.tail_log_file()
         # Никаких assert, так как функция должна просто выйти
 
-    @pytest.mark.asyncio
-    @patch("os.path.exists", return_value=False)
-    async def test_tail_log_file_not_exists(self, mock_os_exists, logging_cog: LoggingCog, mock_text_channel: discord.TextChannel):
-        """Тест, что задача ничего не делает, если файл логов не существует."""
-        logging_cog.log_channel = mock_text_channel # Устанавливаем канал
-        # Просто вызываем, чтобы убедиться, что не будет ошибки
+    async def test_tail_log_file_not_exists(self, logging_cog, mock_text_channel, tmp_path):
+        logging_cog.log_channel = mock_text_channel
+        logging_cog.log_file_path = str(tmp_path / "missing.log")
+        logging_cog.last_read_position = 12
+
+        with patch("cogs.logging_cog.logger.error") as error:
+            await logging_cog.tail_log_file()
+
+        error.assert_not_called()
+        mock_text_channel.send.assert_not_awaited()
+        assert logging_cog.last_read_position == 12
+
+    async def test_unchanged_log_does_not_open_file_or_submit_extra_work(
+        self, logging_cog, mock_text_channel, tmp_path
+    ):
+        path = tmp_path / "tail.log"
+        path.write_text("Запись\n", encoding="utf-8")
+        logging_cog.log_channel = mock_text_channel
+        logging_cog.log_file_path = str(path)
+        logging_cog.last_read_position = path.stat().st_size
+        with (
+            patch("builtins.open") as opened,
+            patch("asyncio.to_thread", wraps=asyncio.to_thread) as run,
+        ):
+            await logging_cog.tail_log_file()
+
+        run.assert_awaited_once_with(logging_cog._read_log_from_position, path.stat().st_size)
+        opened.assert_not_called()
+        mock_text_channel.send.assert_not_awaited()
+        assert logging_cog.last_read_position == path.stat().st_size
+
+    async def test_tail_reads_utf8_append_and_truncated_log(
+        self, logging_cog, mock_text_channel, tmp_path
+    ):
+        path = tmp_path / "tail.log"
+        path.write_text("Первая строка\n", encoding="utf-8")
+        logging_cog.log_channel = mock_text_channel
+        logging_cog.log_file_path = str(path)
+        _, logging_cog.last_read_position = logging_cog._read_full_log()
+
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write("Привет, мир!\n")
         await logging_cog.tail_log_file()
-        mock_text_channel.send.assert_not_called() # Убедимся, что ничего не отправлено
+        mock_text_channel.send.assert_awaited_once_with("```\nПривет, мир!\n```")
+        assert logging_cog.last_read_position == path.stat().st_size
+
+        path.write_text("Старт\n", encoding="utf-8")
+        await logging_cog.tail_log_file()
+        assert mock_text_channel.send.await_args.args[0] == "```\nСтарт\n```"
+        assert logging_cog.last_read_position == path.stat().st_size
+
+        path.write_bytes(b"")
+        await logging_cog.tail_log_file()
+        assert logging_cog.last_read_position == 0
+        assert mock_text_channel.send.await_count == 2
+
+    async def test_stat_error_preserves_offset(self, logging_cog, mock_text_channel):
+        logging_cog.log_channel = mock_text_channel
+        logging_cog.last_read_position = 42
+        with (
+            patch("os.path.getsize", side_effect=PermissionError("access denied")),
+            patch("cogs.logging_cog.logger.error") as error,
+        ):
+            await logging_cog.tail_log_file()
+        error.assert_called_once_with(
+            "[LogCog] Ошибка в tail_log_file: access denied", exc_info=True
+        )
+        assert logging_cog.last_read_position == 42
+        mock_text_channel.send.assert_not_awaited()
 
     @pytest.mark.asyncio
     @patch("builtins.open", new_callable=mock_open)
-    @patch("os.path.exists", return_value=True)
+    @patch("os.path.getsize", return_value=50)
     async def test_tail_log_file_reads_new_lines(
-        self, mock_os_exists, mock_file_open,
+        self, mock_size, mock_file_open,
         logging_cog: LoggingCog, mock_text_channel: discord.TextChannel
     ):
         """Тест, что задача читает и отправляет новые строки."""
@@ -325,9 +384,9 @@ class TestTailLogFileTask:
 
     @pytest.mark.asyncio
     @patch("builtins.open", new_callable=mock_open)
-    @patch("os.path.exists", return_value=True)
+    @patch("os.path.getsize", return_value=50)
     async def test_tail_log_file_multiple_sends_for_long_new_lines(
-        self, mock_os_exists, mock_file_open,
+        self, mock_size, mock_file_open,
         logging_cog: LoggingCog, mock_text_channel: discord.TextChannel
     ):
         """Тест, что длинные новые логи разбиваются на несколько сообщений."""
@@ -350,9 +409,9 @@ class TestTailLogFileTask:
 
     @pytest.mark.asyncio
     @patch("builtins.open", side_effect=IOError("Tail Read Error"))
-    @patch("os.path.exists", return_value=True)
+    @patch("os.path.getsize", return_value=50)
     async def test_tail_log_file_read_error(
-        self, mock_os_exists, mock_file_open_error,
+        self, mock_size, mock_file_open_error,
         logging_cog: LoggingCog, mock_text_channel: discord.TextChannel
     ):
         """Тест обработки ошибки при чтении файла в tail_log_file."""

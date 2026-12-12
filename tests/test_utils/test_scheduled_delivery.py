@@ -1,7 +1,7 @@
 """Доставка переживает перезапуск и не повторяет подтверждённые части."""
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from freezegun import freeze_time
@@ -218,3 +218,23 @@ async def test_other_author_cannot_confirm_delivery(tmp_path):
             "day", channel=channel, bot_id=99, prepare=prepare, send=send, matches=matches
         )
     send.assert_awaited_once()
+
+
+async def test_due_period_is_scheduled_only_until_confirmed(tmp_path):
+    journal = ScheduledDelivery(tmp_path / "state.json")
+    key = "daily:2026-12-31"
+    assert await journal.pending_keys("daily:", due_key=key) == [key]
+
+    with patch.object(journal, "_write", wraps=journal._write) as write:
+        await journal.deliver(
+            key,
+            channel=Channel(),
+            bot_id=99,
+            prepare=AsyncMock(return_value=[{"content": "snapshot"}]),
+            send=AsyncMock(return_value=message(1, "snapshot")),
+            matches=matches,
+        )
+        # Снимок, начало отправки, подтверждение. Очистка без изменений не пишет журнал.
+        assert write.call_count == 3
+
+    assert await journal.pending_keys("daily:", due_key=key) == []

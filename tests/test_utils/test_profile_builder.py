@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from utils.activity_data_manager import ActivityDataManager
-from utils.models import DailyActivity, DailyUserStats
+from utils.models import DailyActivity, DailyUserStats, MonthlyActivity, MonthlyUserStats
 from utils.profile.builder import (
     ProfilePeriod,
     ProfileStatsBuilder,
@@ -86,25 +86,18 @@ class TestProfileStatsBuilder:
     """Тесты объединения локальных источников профиля."""
 
     @pytest.mark.asyncio
-    async def test_build_stats_merges_daily_data_and_calculates_ranks(self) -> None:
+    async def test_build_stats_calculates_ranks(self) -> None:
         builder, activity, user_stats, reactions, _ = _builder()
-        activity.get_monthly_stats = AsyncMock(return_value={"Dota 2": 3600})
-        activity.get_daily_stats_by_prefix = AsyncMock(
-            return_value={"Dota 2": 600, "Counter-Strike 2": 1200}
+        activity.get_profile_games = AsyncMock(
+            return_value={"Dota 2": 4200, "Counter-Strike 2": 1200}
         )
-        user_stats.get_monthly_totals = AsyncMock(
+        user_stats.get_profile_totals = AsyncMock(
             return_value={
-                1: UserTotals(1, 10, 100),
+                1: UserTotals(1, 15, 150),
                 2: UserTotals(2, 20, 10),
-            }
-        )
-        user_stats.get_daily_totals_by_prefix = AsyncMock(
-            return_value={
-                1: UserTotals(1, 5, 50),
                 3: UserTotals(3, 100, 1000),
             }
         )
-        user_stats.merge_totals.side_effect = UserStatsDataManager.merge_totals
         reactions.get_top_authors = AsyncMock(
             return_value=[
                 AuthorLeaderboardEntry(2, 50, 5),
@@ -134,16 +127,45 @@ class TestProfileStatsBuilder:
         assert stats.reaction_rank == 2
         assert stats.current_game == "Dota 2"
         assert stats.data_since == "2024-01-15"
-        activity.get_daily_stats_by_prefix.assert_awaited_once_with(1, "2026-07")
+        activity.get_profile_games.assert_awaited_once_with(1, year=2026, month=7)
+        user_stats.get_profile_totals.assert_awaited_once_with(year=2026, month=7, user_id=None)
         reactions.get_top_authors.assert_awaited_once_with(
             "month",
             1000,
+            author_id=None,
             year=2026,
             month=7,
             excluded_message_ids={999},
             ignore_self_reactions=True,
             timezone=MOSCOW_TZ,
         )
+
+    async def test_personal_profile_only_requests_its_owner(self) -> None:
+        builder, activity, user_stats, reactions, _ = _builder()
+        activity.get_profile_games.return_value = {}
+        user_stats.get_profile_totals.return_value = {1: UserTotals(1, 15, 150)}
+        reactions.get_top_authors.return_value = [AuthorLeaderboardEntry(1, 10, 2)]
+        with (
+            patch("utils.profile.builder.get_settings", return_value=_settings()),
+            patch("utils.profile.builder.in_transaction", return_value=nullcontext()),
+        ):
+            stats = await builder.build_stats(
+                user_id=1, period=ProfilePeriod("year", 2026), eligible_user_ids={1}
+            )
+
+        user_stats.get_profile_totals.assert_awaited_once_with(year=2026, month=None, user_id=1)
+        reactions.get_top_authors.assert_awaited_once_with(
+            "year",
+            1,
+            author_id=1,
+            year=2026,
+            month=None,
+            excluded_message_ids={999},
+            ignore_self_reactions=True,
+            timezone=MOSCOW_TZ,
+        )
+        assert (stats.messages, stats.voice_seconds, stats.reactions) == (15, 150, 10)
+        assert (stats.message_rank, stats.voice_rank, stats.reaction_rank) == (1, 1, 1)
 
     @pytest.mark.asyncio
     async def test_build_moments_filters_by_profile_owner(self) -> None:
@@ -208,30 +230,27 @@ async def test_profile_reads_one_snapshot_while_midnight_transfer_waits(stats_db
         date=day.isoformat(), discord_user_id=42, messages=15, voice_seconds=300
     )
     builder = ProfileStatsBuilder()
-    monthly = builder.activity_manager.get_monthly_stats
-    daily = builder.activity_manager.get_daily_stats_by_prefix
-    monthly_read = asyncio.Event()
+    read_games = builder.activity_manager.get_profile_games
+    games_read = asyncio.Event()
     transfer_started = asyncio.Event()
 
-    async def read_month(*args):
-        result = await monthly(*args)
-        monthly_read.set()
+    async def pause_before_counters(*args, **kwargs):
+        result = await read_games(*args, **kwargs)
+        games_read.set()
+        await transfer_started.wait()
         return result
 
-    async def read_day(*args):
-        await transfer_started.wait()
-        return await daily(*args)
-
     async def transfer() -> None:
-        await monthly_read.wait()
+        await games_read.wait()
         transfer_started.set()
+        # Позднее сообщение входит в следующий снимок, когда текущий уже прочитал игры.
+        await builder.user_stats_manager.add_message(42, target_date=day)
         assert await builder.activity_manager.transfer_daily_to_monthly(day)
         assert await builder.user_stats_manager.transfer_daily_to_monthly(day)
 
     period = ProfilePeriod("month", 2026, 12)
-    with (
-        patch.object(builder.activity_manager, "get_monthly_stats", side_effect=read_month),
-        patch.object(builder.activity_manager, "get_daily_stats_by_prefix", side_effect=read_day),
+    with patch.object(
+        builder.activity_manager, "get_profile_games", side_effect=pause_before_counters
     ):
         async with asyncio.timeout(5):
             stats, _ = await asyncio.gather(
@@ -242,7 +261,12 @@ async def test_profile_reads_one_snapshot_while_midnight_transfer_waits(stats_db
         300,
         [("Dota 2", 600)],
     )
-    assert await builder.build_stats(user_id=42, period=period) == stats
+    after = await builder.build_stats(user_id=42, period=period)
+    assert (after.messages, after.voice_seconds, after.top_games) == (
+        16,
+        stats.voice_seconds,
+        stats.top_games,
+    )
 
 
 @pytest.mark.parametrize("source", ["games", "messages"])
@@ -277,3 +301,32 @@ async def test_first_two_increments_during_archive_are_both_in_profile(stats_db,
         assert stats.top_games == [("Dota 2", 100)]
     else:
         assert (stats.messages, stats.voice_seconds) == (1, 60)
+
+
+@pytest.mark.parametrize(
+    ("period", "first_game", "ranks"),
+    [
+        (ProfilePeriod("month", 2026, 12), "Z", [1, 2, 3, 4]),
+        (ProfilePeriod("year", 2026), "A", [2, 1, 3, 4]),
+        (ProfilePeriod("all"), "A", [2, 1, 4, 3]),
+    ],
+)
+async def test_profile_preserves_tie_order(stats_db, period, first_game, ranks):
+    for uid in (4, 3):
+        await MonthlyUserStats.create(
+            discord_user_id=uid, year=2026, month=12, messages=1, voice_seconds=60
+        )
+    for uid in (2, 1):
+        await DailyUserStats.create(
+            discord_user_id=uid, date="2026-12-01", messages=1, voice_seconds=60
+        )
+    for name in ("Z", "A"):
+        await MonthlyActivity.create(
+            discord_user_id=4, year=2026, month=12, game_name=name, total_seconds_in_month=90
+        )
+
+    builder = ProfileStatsBuilder()
+    stats = [await builder.build_stats(user_id=uid, period=period) for uid in (4, 3, 2, 1)]
+    assert [entry.message_rank for entry in stats] == ranks
+    assert [entry.voice_rank for entry in stats] == ranks
+    assert stats[0].favorite_game == (first_game, 90)

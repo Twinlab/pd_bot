@@ -10,6 +10,8 @@ from pathlib import Path
 
 import aiohttp
 
+from utils.game_api import SharedRequests
+
 logger = logging.getLogger("bot.utils.match_card.images")
 
 _MAPS_DIR = Path(__file__).resolve().parent / "assets" / "maps"
@@ -17,6 +19,7 @@ _MAPS_DIR = Path(__file__).resolve().parent / "assets" / "maps"
 _session: aiohttp.ClientSession | None = None
 _session_lock: asyncio.Lock | None = None
 _cache: OrderedDict[str, bytes] = OrderedDict()
+_downloads = SharedRequests[bytes]()
 _MAX_BYTES = 8 * 1024 * 1024
 _CACHE_MAX_BYTES = 32 * 1024 * 1024
 _CACHE_MAX_ENTRIES = 256
@@ -58,30 +61,34 @@ async def fetch_image_bytes(url: str | None) -> bytes | None:
         _cache.move_to_end(url)
         return _cache[url]
 
-    result: bytes | None = None
     try:
+        # Ожидающий запрос не должен заново открыть сессию во время остановки.
         session = await _get_session()
-        async with session.get(url) as resp:
-            if resp.status == 200:
-                data = bytearray()
-                async for chunk in resp.content.iter_chunked(64 * 1024):
-                    if len(data) + len(chunk) > _MAX_BYTES:
-                        return None
-                    data.extend(chunk)
-                if data:
-                    result = bytes(data)
-            else:
-                logger.debug("Картинка %s вернула HTTP %s", url, resp.status)
+        return await _downloads.run(url, lambda: _download_image(session, url))
     except Exception as e:
         logger.debug("Не удалось загрузить картинку %s: %s", url, e)
+        return None
 
-    if result is not None:
-        _cache[url] = result
-        _cache.move_to_end(url)
-        cache_bytes = sum(len(data) for data in _cache.values())
-        while len(_cache) > _CACHE_MAX_ENTRIES or cache_bytes > _CACHE_MAX_BYTES:
-            _, evicted = _cache.popitem(last=False)
-            cache_bytes -= len(evicted)
+
+async def _download_image(session: aiohttp.ClientSession, url: str) -> bytes | None:
+    async with session.get(url) as resp:
+        if resp.status != 200:
+            logger.debug("Картинка %s вернула HTTP %s", url, resp.status)
+            return None
+        data = bytearray()
+        async for chunk in resp.content.iter_chunked(64 * 1024):
+            if len(data) + len(chunk) > _MAX_BYTES:
+                return None
+            data.extend(chunk)
+        if not data:
+            return None
+
+    result = bytes(data)
+    _cache[url] = result
+    cache_bytes = sum(len(value) for value in _cache.values())
+    while len(_cache) > _CACHE_MAX_ENTRIES or cache_bytes > _CACHE_MAX_BYTES:
+        _, evicted = _cache.popitem(last=False)
+        cache_bytes -= len(evicted)
     return result
 
 

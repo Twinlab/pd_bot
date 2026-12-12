@@ -9,7 +9,6 @@ from utils.game_api import (
     GameApiClient,
     NonRetryable,
     RateLimited,
-    get_cached_response,
     parse_retry_after,
     save_to_cache,
 )
@@ -17,6 +16,7 @@ from utils.schemas import ConstantsResponse
 
 logger = logging.getLogger("bot.utils.dota_api")
 _client = GameApiClient(logger)
+_ITEMS_KEY = "dota_items"
 
 
 class StratzRateLimited(RateLimited):
@@ -140,13 +140,12 @@ async def query_api_with_retry(
 
 async def fetch_items_data(url: str, headers: dict[str, str]) -> dict[int, dict[str, str]]:
     """Возвращает справочник предметов Dota 2 с числовыми ID в качестве ключей."""
-    cache_key = "dota_items"
-    cached_data = await get_cached_response(cache_key)
+    data = await _client.cached(_ITEMS_KEY, lambda: _load_items(url, headers), share_attempt=True)
+    # Вызывающие получают независимые словари, в JSON ключи всегда строковые.
+    return {int(key): item.copy() for key, item in data.items()} if data else {}
 
-    if cached_data is not None:
-        # В JSON числовые ключи словаря превращаются в строки.
-        return {int(k): v for k, v in cached_data.items()}
 
+async def _load_items(url: str, headers: dict[str, str]) -> dict[str, dict[str, str]]:
     query = """
     {
       constants {
@@ -170,13 +169,13 @@ async def fetch_items_data(url: str, headers: dict[str, str]) -> dict[int, dict[
 
         items_dict = {}
         for item in response_model.constants.items:
-            items_dict[item.id] = {
+            items_dict[str(item.id)] = {
                 "name": item.name,
                 "displayName": item.displayName or "",
                 "image": item.image or "",
             }
 
-        await save_to_cache(cache_key, items_dict, ttl=3000)
+        await save_to_cache(_ITEMS_KEY, items_dict, ttl=3000)
 
         return items_dict
 

@@ -123,6 +123,69 @@ def resolve_period_range(
     return None, None
 
 
+def _reaction_scores(
+    period: PeriodType,
+    *,
+    year: int | None,
+    month: int | None,
+    author_id: int | None,
+    allowed_channel_ids: set[int] | None,
+    excluded_message_ids: set[int] | None,
+    excluded_user_ids: set[int] | None,
+    ignore_self_reactions: bool,
+    timezone: tzinfo,
+) -> tuple[str, list[object]]:
+    """Общие фильтры и число уникальных участников для каждого сообщения."""
+    start, end = resolve_period_range(period, year=year, month=month, timezone=timezone)
+    params: list[object] = []
+    reactors = ["mr.message_id = rm.message_id"]
+    if ignore_self_reactions:
+        reactors.append("mr.user_id != rm.author_id")
+    if excluded_user_ids:
+        placeholders = ",".join("?" for _ in excluded_user_ids)
+        reactors.append(f"mr.user_id NOT IN ({placeholders})")
+        params.extend(sorted(excluded_user_ids))
+
+    messages = ["rm.is_deleted = 0"]
+    if allowed_channel_ids is not None:
+        placeholders = ",".join("?" for _ in allowed_channel_ids)
+        messages.append(f"rm.channel_id IN ({placeholders})")
+        params.extend(sorted(allowed_channel_ids))
+    if start is not None and end is not None:
+        messages.append("rm.posted_at >= ? AND rm.posted_at < ?")
+        # В SQLite время публикации хранится в UTC без суффикса часового пояса.
+        params.extend([start.replace(tzinfo=None), end.replace(tzinfo=None)])
+    if author_id is not None:
+        messages.append("rm.author_id = ?")
+        params.append(author_id)
+    if excluded_message_ids:
+        placeholders = ",".join("?" for _ in excluded_message_ids)
+        messages.append(f"rm.message_id NOT IN ({placeholders})")
+        params.extend(sorted(excluded_message_ids))
+    if excluded_user_ids:
+        placeholders = ",".join("?" for _ in excluded_user_ids)
+        messages.append(f"rm.author_id NOT IN ({placeholders})")
+        params.extend(sorted(excluded_user_ids))
+
+    # Без MATERIALIZED SQLite повторяет коррелированный COUNT при фильтрации и суммировании.
+    # Тексты и ссылки нужны только для сообщений, уже попавших в топ.
+    sql = f"""
+        WITH counts AS MATERIALIZED (
+            SELECT rm.message_id, rm.author_id, rm.historical_reaction_count,
+                   (SELECT COUNT(DISTINCT mr.user_id)
+                    FROM message_reactors AS mr
+                    WHERE {" AND ".join(reactors)}) AS live_count
+            FROM reacted_messages AS rm
+            WHERE {" AND ".join(messages)}
+        ), scores AS (
+            SELECT message_id, author_id, live_count,
+                   COALESCE(NULLIF(live_count, 0), historical_reaction_count, 0) AS score
+            FROM counts
+        )
+    """
+    return sql, params
+
+
 class TopReactionsDataManager:
     """Управляет хранением и запросами для лидерборда реакций."""
 
@@ -352,104 +415,47 @@ class TopReactionsDataManager:
             return []
 
         try:
-            start, end = resolve_period_range(
+            scores, params = _reaction_scores(
                 period,
                 year=year,
                 month=month,
+                author_id=author_id,
+                allowed_channel_ids=allowed_channel_ids,
+                excluded_message_ids=excluded_message_ids,
+                excluded_user_ids=excluded_user_ids,
+                ignore_self_reactions=ignore_self_reactions,
                 timezone=timezone,
             )
-
-            # Порядок параметров соответствует порядку подстановки в ON, WHERE и LIMIT.
-            params: list[object] = []
-
-            # Фильтры в ON сохраняют сообщения с историческим счётчиком,
-            # даже если у них исключены все участники, поставившие реакции.
-            self_join_filter = " AND mr.user_id != rm.author_id" if ignore_self_reactions else ""
-            reactor_filter = ""
-            if excluded_user_ids:
-                ph = ",".join(["?"] * len(excluded_user_ids))
-                reactor_filter = f" AND mr.user_id NOT IN ({ph})"
-                params.extend(excluded_user_ids)
-
-            where_clauses = ["rm.is_deleted = 0"]
-            if allowed_channel_ids is not None:
-                placeholders = ",".join(["?"] * len(allowed_channel_ids))
-                where_clauses.append(f"rm.channel_id IN ({placeholders})")
-                params.extend(sorted(allowed_channel_ids))
-            if start is not None and end is not None:
-                where_clauses.append("rm.posted_at >= ?")
-                where_clauses.append("rm.posted_at < ?")
-                # posted_at хранится в UTC без суффикса часового пояса. Сравниваем в том же формате.
-                params.extend([start.replace(tzinfo=None), end.replace(tzinfo=None)])
-            if author_id is not None:
-                where_clauses.append("rm.author_id = ?")
-                params.append(author_id)
-            if excluded_message_ids:
-                placeholders = ",".join(["?"] * len(excluded_message_ids))
-                where_clauses.append(f"rm.message_id NOT IN ({placeholders})")
-                params.extend(excluded_message_ids)
-            if excluded_user_ids:
-                ph_authors = ",".join(["?"] * len(excluded_user_ids))
-                where_clauses.append(f"rm.author_id NOT IN ({ph_authors})")
-                params.extend(excluded_user_ids)
-
-            where_sql = " AND ".join(where_clauses)
-
-            sql = f"""
-                SELECT
-                    rm.message_id,
-                    rm.channel_id,
-                    rm.author_id,
-                    rm.content,
-                    rm.jump_url,
-                    rm.posted_at,
-                    rm.historical_reaction_count,
-                    COUNT(DISTINCT mr.user_id) AS live_count
-                FROM reacted_messages AS rm
-                LEFT JOIN message_reactors AS mr
-                    ON mr.message_id = rm.message_id{self_join_filter}{reactor_filter}
-                WHERE {where_sql}
-                GROUP BY
-                    rm.message_id, rm.channel_id, rm.author_id, rm.content,
-                    rm.jump_url, rm.posted_at, rm.historical_reaction_count
-                HAVING live_count > 0 OR COALESCE(rm.historical_reaction_count, 0) > 0
-                ORDER BY
-                    CASE WHEN live_count > 0 THEN live_count
-                         ELSE COALESCE(rm.historical_reaction_count, 0) END DESC, rm.message_id ASC
-                LIMIT ?
+            sql = f"""{scores}
+                SELECT rm.message_id, rm.channel_id, rm.author_id, rm.content,
+                       rm.jump_url, rm.posted_at, ranked.score, ranked.live_count
+                FROM (
+                    SELECT message_id, score, live_count
+                    FROM scores
+                    WHERE score > 0
+                    ORDER BY score DESC, message_id ASC
+                    LIMIT ?
+                ) AS ranked
+                JOIN reacted_messages AS rm ON rm.message_id = ranked.message_id
+                ORDER BY ranked.score DESC, rm.message_id ASC
             """
             params.append(limit)
-
             conn = Tortoise.get_connection("default")
             _, rows = await conn.execute_query(sql, params)
 
-            entries: list[LeaderboardEntry] = []
-            for row in rows:
-                live = int(row["live_count"] or 0)
-                historical = row["historical_reaction_count"]
-                if live > 0:
-                    count = live
-                    is_hist = False
-                elif historical:
-                    count = int(historical)
-                    is_hist = True
-                else:
-                    continue
-
-                entries.append(
-                    LeaderboardEntry(
-                        message_id=int(row["message_id"]),
-                        channel_id=int(row["channel_id"]),
-                        author_id=int(row["author_id"]),
-                        content=row["content"],
-                        jump_url=row["jump_url"],
-                        posted_at=_to_datetime(row["posted_at"]),
-                        reactor_count=count,
-                        is_historical=is_hist,
-                    )
+            return [
+                LeaderboardEntry(
+                    message_id=int(row["message_id"]),
+                    channel_id=int(row["channel_id"]),
+                    author_id=int(row["author_id"]),
+                    content=row["content"],
+                    jump_url=row["jump_url"],
+                    posted_at=_to_datetime(row["posted_at"]),
+                    reactor_count=int(row["score"]),
+                    is_historical=row["live_count"] == 0,
                 )
-
-            return entries
+                for row in rows
+            ]
         except Exception as e:
             logger.error(f"Ошибка get_leaderboard period={period}: {e}", exc_info=True)
             if strict:
@@ -463,6 +469,7 @@ class TopReactionsDataManager:
         *,
         year: int | None = None,
         month: int | None = None,
+        author_id: int | None = None,
         allowed_channel_ids: set[int] | None = None,
         excluded_message_ids: set[int] | None = None,
         excluded_user_ids: set[int] | None = None,
@@ -481,6 +488,7 @@ class TopReactionsDataManager:
             limit: Сколько авторов вернуть.
             year: Год отчёта. Без месяца охватывает весь год.
             month: Явный месяц 1–12. Без ``year`` берёт текущий год.
+            author_id: Ограничить расчёт сообщениями одного автора.
             allowed_channel_ids: Разрешённые каналы. Пустой набор запрещает все,
                 None оставляет выборку без ограничения по каналам.
             excluded_message_ids: ID служебных и других исключённых сообщений.
@@ -495,84 +503,26 @@ class TopReactionsDataManager:
         if allowed_channel_ids is not None and not allowed_channel_ids:
             return []
         try:
-            start, end = resolve_period_range(
+            scores, params = _reaction_scores(
                 period,
                 year=year,
                 month=month,
+                author_id=author_id,
+                allowed_channel_ids=allowed_channel_ids,
+                excluded_message_ids=excluded_message_ids,
+                excluded_user_ids=excluded_user_ids,
+                ignore_self_reactions=ignore_self_reactions,
                 timezone=timezone,
             )
-
-            self_filter = (
-                " AND message_reactors.user_id != reacted_messages.author_id"
-                if ignore_self_reactions
-                else ""
-            )
-            reactor_filter = ""
-            if excluded_user_ids:
-                ph = ",".join(["?"] * len(excluded_user_ids))
-                reactor_filter = f" AND message_reactors.user_id NOT IN ({ph})"
-            subquery_filter = self_filter + reactor_filter
-
-            # Каждый из двух подзапросов требует свой набор ID перед параметрами WHERE.
-            params: list[object] = []
-            if excluded_user_ids:
-                params.extend(excluded_user_ids)
-                params.extend(excluded_user_ids)
-
-            where_clauses = ["is_deleted = 0"]
-            if allowed_channel_ids is not None:
-                placeholders = ",".join(["?"] * len(allowed_channel_ids))
-                where_clauses.append(f"channel_id IN ({placeholders})")
-                params.extend(sorted(allowed_channel_ids))
-            if start is not None and end is not None:
-                where_clauses.append("posted_at >= ?")
-                where_clauses.append("posted_at < ?")
-                # Наивный UTC под формат хранения posted_at (см. get_leaderboard).
-                params.extend([start.replace(tzinfo=None), end.replace(tzinfo=None)])
-            if excluded_message_ids:
-                placeholders = ",".join(["?"] * len(excluded_message_ids))
-                where_clauses.append(f"message_id NOT IN ({placeholders})")
-                params.extend(excluded_message_ids)
-            if excluded_user_ids:
-                ph_authors = ",".join(["?"] * len(excluded_user_ids))
-                where_clauses.append(f"author_id NOT IN ({ph_authors})")
-                params.extend(excluded_user_ids)
-
-            where_sql = " AND ".join(where_clauses)
-
-            sql = f"""
-                SELECT
-                    author_id,
-                    SUM(effective) AS total,
-                    COUNT(*) AS msgs
-                FROM (
-                    SELECT
-                        author_id,
-                        CASE
-                            WHEN (
-                                SELECT COUNT(DISTINCT user_id)
-                                FROM message_reactors
-                                WHERE message_reactors.message_id = reacted_messages.message_id
-                                {subquery_filter}
-                            ) > 0 THEN (
-                                SELECT COUNT(DISTINCT user_id)
-                                FROM message_reactors
-                                WHERE message_reactors.message_id = reacted_messages.message_id
-                                {subquery_filter}
-                            )
-                            ELSE COALESCE(historical_reaction_count, 0)
-                        END AS effective
-                    FROM reacted_messages
-                    WHERE {where_sql}
-                ) AS per_message
-                WHERE effective > 0
+            sql = f"""{scores}
+                SELECT author_id, SUM(score) AS total, COUNT(*) AS msgs
+                FROM scores
+                WHERE score > 0
                 GROUP BY author_id
-                HAVING total > 0
                 ORDER BY total DESC, author_id ASC
                 LIMIT ?
             """
             params.append(limit)
-
             conn = Tortoise.get_connection("default")
             _, rows = await conn.execute_query(sql, params)
 

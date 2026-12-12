@@ -12,6 +12,8 @@ from utils.activity.reports import (
     run_automatic_monthly_report,
     send_daily_report,
 )
+from utils.activity_data_manager import ActivityDataManager
+from utils.models import MonthlyActivity
 from utils.scheduled_delivery import ScheduledDelivery
 
 
@@ -48,6 +50,7 @@ async def test_archive_failure_does_not_repeat_already_sent_day(tmp_path):
     with freeze_time("2026-10-29 15:00:00") as clock:
         await cog.report_delivery.activation_time()
         clock.move_to("2026-10-30 00:00:00")
+        cog.data_manager.get_pending_daily_dates.return_value = [date(2026, 10, 29)]
         cog.data_manager.transfer_daily_to_monthly.return_value = False
         await run_automatic_daily_report(cog)
         cog.report_delivery = ScheduledDelivery(path)
@@ -129,7 +132,10 @@ async def test_pending_month_is_retried_even_after_next_month(tmp_path):
 async def test_first_activation_does_not_publish_old_archive(tmp_path):
     cog, channel = report_cog(tmp_path / "reports.json")
     with freeze_time("2026-11-02 12:00:00"):
-        cog.data_manager.get_pending_daily_dates.return_value = [date(2026, 10, 15)]
+        cog.data_manager.get_pending_daily_dates.return_value = [
+            date(2026, 10, 15),
+            date(2026, 11, 1),
+        ]
         await run_automatic_daily_report(cog)
         await run_automatic_monthly_report(cog)
     channel.send.assert_not_awaited()
@@ -167,3 +173,35 @@ async def test_reports_wait_for_recorded_intervals_and_available_server(tmp_path
     cog.data_manager.get_aggregated_monthly_stats.assert_awaited_once_with(
         2026, 10, strict=True, include_pending=True
     )
+
+
+async def test_completed_periods_skip_empty_archive_but_accept_late_writes(tmp_path, stats_db):
+    path = tmp_path / "reports.json"
+    cog, channel = report_cog(path)
+    manager = cog.data_manager = ActivityDataManager()
+    transfer = AsyncMock(wraps=manager.transfer_daily_to_monthly)
+    manager.transfer_daily_to_monthly = transfer
+    day = date(2026, 12, 31)
+
+    with freeze_time("2026-12-31 16:00:00", real_asyncio=True) as clock:
+        await cog.report_delivery.activation_time()
+        clock.move_to("2027-01-01 09:00:00")
+        await run_automatic_daily_report(cog)
+        await run_automatic_monthly_report(cog)
+        assert channel.send.await_count == 2
+
+        cog.report_delivery = ScheduledDelivery(path)
+        assert cog.bot.get_channel.call_count == 2
+        transfer.reset_mock()
+        await run_automatic_daily_report(cog, flush=False)
+        await run_automatic_monthly_report(cog)
+        assert cog.bot.get_channel.call_count == 2
+        transfer.assert_not_awaited()
+
+        await manager.update_activity(123, "Dota 2", 15, target_date=day)
+        await run_automatic_daily_report(cog, flush=False)
+        await run_automatic_daily_report(cog, flush=False)
+        transfer.assert_awaited_once_with(day)
+        assert channel.send.await_count == 2
+        row = await MonthlyActivity.get(discord_user_id=123, year=2026, month=12)
+        assert row.total_seconds_in_month == 15
