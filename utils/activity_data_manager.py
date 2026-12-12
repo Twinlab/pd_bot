@@ -4,7 +4,7 @@ import logging
 from collections import defaultdict
 from datetime import date
 
-from tortoise.exceptions import IntegrityError
+from tortoise import Tortoise
 from tortoise.expressions import F
 from tortoise.functions import Sum
 
@@ -43,29 +43,16 @@ class ActivityDataManager:
         target_date_str = (target_date or moscow_today()).isoformat()
 
         try:
-            updated_count = await DailyActivity.filter(
-                discord_user_id=user_id, game_name=game_name, date=target_date_str
-            ).update(seconds_played_today=F("seconds_played_today") + elapsed_seconds)
-
-            if not updated_count:
-                try:
-                    await DailyActivity.create(
-                        discord_user_id=user_id,
-                        game_name=game_name,
-                        date=target_date_str,
-                        seconds_played_today=elapsed_seconds,
-                    )
-                except IntegrityError:
-                    # Между UPDATE и INSERT другой вызов мог создать ту же строку.
-                    logger.debug(
-                        "Race condition в update_activity для %s/%s/%s — повторяем update",
-                        user_id,
-                        game_name,
-                        target_date_str,
-                    )
-                    await DailyActivity.filter(
-                        discord_user_id=user_id, game_name=game_name, date=target_date_str
-                    ).update(seconds_played_today=F("seconds_played_today") + elapsed_seconds)
+            # Между отдельными INSERT и повторным UPDATE строка может уйти в архив.
+            await Tortoise.get_connection("default").execute_query(
+                """
+                INSERT INTO daily_activity (discord_user_id, game_name, date, seconds_played_today)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(discord_user_id, game_name, date) DO UPDATE SET
+                    seconds_played_today = seconds_played_today + excluded.seconds_played_today
+                """,
+                [user_id, game_name, target_date_str, elapsed_seconds],
+            )
 
             logger.debug(
                 f"Обновлена дневная активность в БД для {user_id} - {game_name} "

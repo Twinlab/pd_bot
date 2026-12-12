@@ -1,5 +1,6 @@
 """Тесты для кога TwitchCog."""
 
+import asyncio
 import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -152,6 +153,17 @@ class TestTwitchCogInitAndLoad:
             await twitch_cog.cog_load()
             twitch_cog.twitch_api.initialize.assert_called_once()
             mock_check_streams_start.assert_called_once()
+
+    @pytest.mark.parametrize("error", [asyncio.CancelledError(), RuntimeError("init failed")])
+    async def test_incomplete_cog_load_closes_twitch(self, twitch_cog: TwitchCog, error):
+        assert twitch_cog.twitch_api is not None
+        api = twitch_cog.twitch_api
+        api.initialize = AsyncMock(side_effect=error)
+        api.close = AsyncMock()
+        with patch.object(twitch_cog.check_streams, "start") as start, pytest.raises(type(error)):
+            await twitch_cog.cog_load()
+        api.close.assert_awaited_once()
+        start.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_cog_load_without_api(

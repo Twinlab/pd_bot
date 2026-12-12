@@ -333,6 +333,9 @@ async def run_automatic_daily_report(
         )
         if flush:
             await cog_instance.update_current_activities()
+        # Отправленный снимок неизменяем. Дождёмся записи хвостов за вчера перед его фиксацией.
+        if not cog_instance.reports_ready:
+            return
         pending = await delivery.pending_keys("daily:") if delivery else []
         dates = sorted(
             {
@@ -342,6 +345,8 @@ async def run_automatic_daily_report(
             }
         )
         for target in dates:
+            if not cog_instance.reports_ready:
+                return
             if target >= first_day:
                 sent = await send_daily_report(target, cog_instance.bot, manager, delivery=delivery)
                 if not sent:
@@ -373,6 +378,8 @@ async def run_automatic_monthly_report(cog_instance: "ActivityTracker") -> None:
             previous = now.date().replace(day=1) - timedelta(days=1)
             periods.add((previous.year, previous.month))
         for year, month in sorted(periods):
+            if not cog_instance.reports_ready:
+                return
             await send_monthly_report(
                 year,
                 month,

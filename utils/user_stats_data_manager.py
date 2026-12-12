@@ -5,7 +5,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date
 
-from tortoise.exceptions import IntegrityError
+from tortoise import Tortoise
 from tortoise.expressions import F
 from tortoise.functions import Sum
 from tortoise.transactions import in_transaction
@@ -51,35 +51,24 @@ class UserStatsDataManager:
 
         target_date_str = (target_date or moscow_today()).isoformat()
         try:
-            updated = await DailyUserStats.filter(
-                discord_user_id=user_id, date=target_date_str
-            ).update(
-                messages=F("messages") + messages,
-                voice_seconds=F("voice_seconds") + voice_seconds,
+            # Голос, сообщения и перенос дня могут конкурировать за одну строку.
+            await Tortoise.get_connection("default").execute_query(
+                """
+                INSERT INTO daily_user_stats (discord_user_id, date, messages, voice_seconds)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(discord_user_id, date) DO UPDATE SET
+                    messages = messages + excluded.messages,
+                    voice_seconds = voice_seconds + excluded.voice_seconds
+                """,
+                [user_id, target_date_str, messages, voice_seconds],
             )
-            if not updated:
-                try:
-                    await DailyUserStats.create(
-                        discord_user_id=user_id,
-                        date=target_date_str,
-                        messages=messages,
-                        voice_seconds=voice_seconds,
-                    )
-                except IntegrityError:
-                    # Между UPDATE и INSERT другой вызов мог создать ту же строку.
-                    await DailyUserStats.filter(
-                        discord_user_id=user_id, date=target_date_str
-                    ).update(
-                        messages=F("messages") + messages,
-                        voice_seconds=F("voice_seconds") + voice_seconds,
-                    )
         except Exception as e:
             logger.error(f"Ошибка инкремента daily_user_stats для {user_id}: {e}", exc_info=True)
             raise
 
-    async def add_message(self, user_id: int) -> None:
-        """Прибавляет одно сообщение пользователю за сегодня."""
-        await self._increment_daily(user_id, messages=1, voice_seconds=0)
+    async def add_message(self, user_id: int, *, target_date: date | None = None) -> None:
+        """Учитывает сообщение на дату его отправки по Москве."""
+        await self._increment_daily(user_id, messages=1, voice_seconds=0, target_date=target_date)
 
     async def add_voice_seconds(
         self,

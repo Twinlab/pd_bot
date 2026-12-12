@@ -85,6 +85,7 @@ def mock_cog(mock_bot, mock_data_manager):
     cog.bot = mock_bot
     cog.data_manager = mock_data_manager
     cog.report_delivery = None
+    cog.reports_ready = True
     cog.update_current_activities = AsyncMock()
     return cog
 

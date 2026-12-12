@@ -2,14 +2,16 @@
 
 import asyncio
 from datetime import UTC, date, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 import pytest
 from freezegun import freeze_time
 
-from cogs.activity import ActivityTracker
+from cogs.activity import ActivityTracker, _GameSession
 from utils.activity_data_manager import ActivityDataManager
+from utils.time_utils import MOSCOW_TZ
 
 
 @pytest.fixture(autouse=True)
@@ -32,7 +34,8 @@ class TestActivityTrackerInit:
         assert activity_tracker.bot == mock_bot
         assert isinstance(activity_tracker.data_manager, ActivityDataManager)
         assert isinstance(activity_tracker.current_activities, dict)
-        assert activity_tracker.scan_scheduled is False
+        assert activity_tracker._disconnected_at is None
+        assert activity_tracker._guild_unavailable is False
 
     def test_activity_tracker_init_tasks(self, mock_bot):
         """Тест запуска фоновых задач при инициализации."""
@@ -71,7 +74,7 @@ class TestFailedActivityWrites:
         start = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
         ended = start + timedelta(minutes=5)
         retried = start + timedelta(minutes=15)
-        tracker.current_activities[123] = ("Dota 2", start)
+        tracker.current_activities[123] = _GameSession("Dota 2", start)
         before = MagicMock(spec=discord.Member)
         before.id = 123
         before.bot = False
@@ -98,7 +101,7 @@ class TestFailedActivityWrites:
 
             assert tracker._pending_activity == {(123, "Dota 2", start.date()): 300}
             if event == "switch":
-                assert tracker.current_activities[123] == ("Counter-Strike 2", ended)
+                assert tracker.current_activities[123] == _GameSession("Counter-Strike 2", ended)
             else:
                 assert 123 not in tracker.current_activities
 
@@ -181,13 +184,13 @@ class TestActivityTracking:
             await tracker.scan_all_users_activity()
 
         mock_bot.wait_until_ready.assert_awaited_once()
-        assert tracker.current_activities == {mock_member.id: ("Test Game", now)}
+        assert tracker.current_activities == {mock_member.id: _GameSession("Test Game", now)}
 
     async def test_update_current_activities(self, mock_bot):
         """Повторное сохранение в тот же момент не начисляет уже записанное время."""
         tracker = ActivityTracker(mock_bot)
         now = datetime(2026, 9, 10, 12, tzinfo=UTC)
-        tracker.current_activities[123] = ("Test Game", now - timedelta(minutes=30))
+        tracker.current_activities[123] = _GameSession("Test Game", now - timedelta(minutes=30))
         with (
             patch("cogs.activity.datetime") as clock,
             patch.object(tracker.data_manager, "update_activity", new_callable=AsyncMock) as save,
@@ -197,7 +200,7 @@ class TestActivityTracking:
             await tracker.update_current_activities()
 
         save.assert_awaited_once_with(123, "Test Game", 1800, target_date=date(2026, 9, 10))
-        assert tracker.current_activities == {123: ("Test Game", now)}
+        assert tracker.current_activities == {123: _GameSession("Test Game", now, qualified=True)}
 
     @pytest.mark.asyncio
     async def test_on_presence_update_start_game(self, mock_bot):
@@ -225,7 +228,7 @@ class TestActivityTracking:
             await activity_tracker.on_presence_update(before, after)
 
             assert after.id in activity_tracker.current_activities
-            assert activity_tracker.current_activities[after.id][0] == "Test Game"
+            assert activity_tracker.current_activities[after.id].game == "Test Game"
 
     @pytest.mark.asyncio
     @freeze_time("2026-09-10 12:00:00+00:00", real_asyncio=True)
@@ -236,7 +239,7 @@ class TestActivityTracking:
         user_id = 123456789
         game_name = "Test Game"
         start_time = datetime.now(UTC) - timedelta(minutes=30)  # 30 минут назад
-        activity_tracker.current_activities[user_id] = (game_name, start_time)
+        activity_tracker.current_activities[user_id] = _GameSession(game_name, start_time)
 
         before = MagicMock(spec=discord.Member)
         before.bot = False
@@ -410,16 +413,28 @@ class TestCommands:
 class TestEventHandlers:
     """Тесты для обработчиков событий ActivityTracker."""
 
-    async def test_on_ready_schedules_one_initial_scan(self, mock_bot):
+    async def test_ready_reconciles_every_snapshot_without_resetting_same_game(
+        self, mock_bot, mock_member, mock_guild
+    ):
         tracker = ActivityTracker(mock_bot)
-        assert tracker.scan_scheduled is False
-        with patch.object(tracker, "scan_all_users_activity") as scan:
+        mock_bot.guilds = [mock_guild]
+        mock_guild.unavailable = False
+        mock_guild.members = [mock_member]
+        mock_member.bot = False
+        mock_member.roles = []
+        mock_member.activities = [discord.Game("Dota 2")]
+        start = datetime(2026, 9, 10, 12, tzinfo=UTC)
+        with patch("cogs.activity.datetime") as clock:
+            clock.now.return_value = start
+            await tracker.on_guild_available(mock_guild)
+            assert not tracker.current_activities
             await tracker.on_ready()
-            assert tracker.scan_scheduled is True
-            scan.assert_awaited_once()
+            clock.now.return_value += timedelta(seconds=50)
             await tracker.on_ready()
-            assert tracker.scan_scheduled is True
-            scan.assert_awaited_once()
+            assert tracker.current_activities[mock_member.id] == _GameSession("Dota 2", start)
+            mock_member.activities = []
+            await tracker.on_ready()
+            assert not tracker.current_activities
 
     @pytest.mark.asyncio
     async def test_on_presence_update_bot_user(self, mock_bot):
@@ -467,7 +482,7 @@ class TestEventHandlers:
         mock_activity.type = discord.ActivityType.playing
         mock_activity.name = "Test Game"
 
-        # Создаем моки для before и after (одинаковая активность)
+        # Discord может повторно прислать текущую игру при обновлении другого статуса.
         before = MagicMock(spec=discord.Member)
         before.bot = False
         before.id = 123456789
@@ -478,10 +493,13 @@ class TestEventHandlers:
         after.id = 123456789
         after.activities = [mock_activity]
 
+        start = datetime.now(UTC) - timedelta(minutes=5)
+        session = _GameSession("Test Game", start)
+        activity_tracker.current_activities[after.id] = session
         with patch("cogs.activity.is_application", return_value=False):
             await activity_tracker.on_presence_update(before, after)
 
-            assert len(activity_tracker.current_activities) == 0
+        assert activity_tracker.current_activities == {after.id: _GameSession("Test Game", start)}
 
     @pytest.mark.asyncio
     async def test_on_presence_update_error_handling(self, mock_bot):
@@ -509,79 +527,37 @@ class TestEventHandlers:
 
 
 class TestBackgroundTasksBeforeLoop:
-    """Тесты для методов before_loop фоновых задач."""
+    @pytest.mark.parametrize(
+        "before", ["before_periodic_save", "before_daily_report", "before_monthly_report"]
+    )
+    async def test_waits_until_ready(self, mock_bot, before: str):
+        tracker = ActivityTracker(mock_bot)
+        ready = asyncio.Event()
+        mock_bot.wait_until_ready = AsyncMock(side_effect=ready.wait)
+        waiting = asyncio.create_task(getattr(tracker, before)())
+        await asyncio.sleep(0)
+        assert not waiting.done()
+        ready.set()
+        await waiting
+        mock_bot.wait_until_ready.assert_awaited_once()
 
-    @pytest.mark.asyncio
-    async def test_before_periodic_save_success(self, mock_bot):
-        """Тест успешного выполнения before_periodic_save."""
-        activity_tracker = ActivityTracker(mock_bot)
-
-        mock_bot.wait_until_ready = AsyncMock()
-
-        await activity_tracker.before_periodic_save()
-
-        mock_bot.wait_until_ready.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_before_periodic_save_runtime_error(self, mock_bot):
-        """Тест обработки RuntimeError в before_periodic_save."""
-        activity_tracker = ActivityTracker(mock_bot)
-
-        mock_bot.wait_until_ready = AsyncMock(
-            side_effect=RuntimeError("Client has not been properly initialised")
-        )
-
-        # Вызываем метод before_periodic_save (не должен выбрасывать исключение)
-        await activity_tracker.before_periodic_save()
-
-        mock_bot.wait_until_ready.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_before_periodic_save_other_runtime_error(self, mock_bot):
-        """Тест обработки другой RuntimeError в before_periodic_save."""
-        activity_tracker = ActivityTracker(mock_bot)
-
-        mock_bot.wait_until_ready = AsyncMock(side_effect=RuntimeError("Other error"))
-
-        # Вызываем метод before_periodic_save (не должен выбрасывать исключение)
-        await activity_tracker.before_periodic_save()
-
-        mock_bot.wait_until_ready.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_before_periodic_save_general_exception(self, mock_bot):
-        """Тест обработки общего исключения в before_periodic_save."""
-        activity_tracker = ActivityTracker(mock_bot)
-
-        # Настраиваем mock_bot.wait_until_ready для выброса общего исключения
-        mock_bot.wait_until_ready = AsyncMock(side_effect=Exception("General error"))
-
-        # Вызываем метод before_periodic_save (не должен выбрасывать исключение)
-        await activity_tracker.before_periodic_save()
-
-        mock_bot.wait_until_ready.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_before_daily_report_success(self, mock_bot):
-        """Тест успешного выполнения before_daily_report."""
-        activity_tracker = ActivityTracker(mock_bot)
-
-        mock_bot.wait_until_ready = AsyncMock()
-
-        await activity_tracker.before_daily_report()
-
-        mock_bot.wait_until_ready.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_before_monthly_report_success(self, mock_bot):
-        """Тест успешного выполнения before_monthly_report."""
-        activity_tracker = ActivityTracker(mock_bot)
-
-        mock_bot.wait_until_ready = AsyncMock()
-
-        await activity_tracker.before_monthly_report()
-
-        mock_bot.wait_until_ready.assert_called_once()
+    @pytest.mark.parametrize(
+        "before", ["before_periodic_save", "before_daily_report", "before_monthly_report"]
+    )
+    @pytest.mark.parametrize(
+        "error",
+        [
+            RuntimeError("Client has not been properly initialised"),
+            RuntimeError("Another error"),
+            ValueError("Invalid state"),
+        ],
+    )
+    async def test_wait_failure_does_not_allow_loop_to_start(self, mock_bot, before, error):
+        tracker = ActivityTracker(mock_bot)
+        mock_bot.wait_until_ready = AsyncMock(side_effect=error)
+        with pytest.raises(type(error), match=str(error)):
+            await getattr(tracker, before)()
+        mock_bot.wait_until_ready.assert_awaited_once()
 
 
 class TestUpdateCurrentActivitiesEdgeCases:
@@ -608,14 +584,14 @@ class TestUpdateCurrentActivitiesEdgeCases:
         user_id = 123456789
         game_name = "Test Game"
         future_time = datetime.now(UTC) + timedelta(minutes=30)  # Время в будущем
-        activity_tracker.current_activities[user_id] = (game_name, future_time)
+        activity_tracker.current_activities[user_id] = _GameSession(game_name, future_time)
 
         await activity_tracker.update_current_activities()
 
         assert user_id in activity_tracker.current_activities
-        assert activity_tracker.current_activities[user_id][0] == game_name
+        assert activity_tracker.current_activities[user_id].game == game_name
         # Время должно быть обновлено на текущее
-        assert activity_tracker.current_activities[user_id][1] <= datetime.now(UTC)
+        assert activity_tracker.current_activities[user_id].cursor <= datetime.now(UTC)
 
     @pytest.mark.asyncio
     async def test_update_current_activities_too_long_session(self, mock_bot):
@@ -626,7 +602,7 @@ class TestUpdateCurrentActivitiesEdgeCases:
         user_id = 123456789
         game_name = "Test Game"
         old_time = datetime.now(UTC) - timedelta(days=3)  # 3 дня назад
-        activity_tracker.current_activities[user_id] = (game_name, old_time)
+        activity_tracker.current_activities[user_id] = _GameSession(game_name, old_time)
 
         # Настраиваем конфиг бота
         mock_bot.settings.timeouts.activity_max_record = 172800  # 2 дня
@@ -645,7 +621,7 @@ class TestUpdateCurrentActivitiesEdgeCases:
         user_id = 123456789
         game_name = "Test Game"
         recent_time = datetime.now(UTC) - timedelta(seconds=5)  # 5 секунд назад
-        activity_tracker.current_activities[user_id] = (game_name, recent_time)
+        activity_tracker.current_activities[user_id] = _GameSession(game_name, recent_time)
 
         # Настраиваем конфиг бота
         mock_bot.settings.timeouts.activity_min_record = 10  # 10 секунд
@@ -664,7 +640,7 @@ class TestUpdateCurrentActivitiesEdgeCases:
         user_id = 123456789
         game_name = "Test Game"
         start_time = datetime.now(UTC) - timedelta(minutes=30)
-        activity_tracker.current_activities[user_id] = (game_name, start_time)
+        activity_tracker.current_activities[user_id] = _GameSession(game_name, start_time)
 
         # Патчим data_manager.update_activity для выброса исключения
         with patch.object(activity_tracker.data_manager, "update_activity") as mock_update:
@@ -675,7 +651,7 @@ class TestUpdateCurrentActivitiesEdgeCases:
 
             mock_update.assert_awaited_once()
 
-            assert activity_tracker.current_activities[user_id][1] > start_time
+            assert activity_tracker.current_activities[user_id].cursor > start_time
             assert (
                 sum(activity_tracker._pending_activity.values()) == mock_update.await_args.args[2]
             )
@@ -690,7 +666,7 @@ class TestUpdateCurrentActivitiesEdgeCases:
         user_id = 123456789
         first_now = datetime(2026, 8, 20, 12, 0, tzinfo=UTC)
         second_now = first_now + timedelta(seconds=5)
-        activity_tracker.current_activities[user_id] = (
+        activity_tracker.current_activities[user_id] = _GameSession(
             "Dota 2",
             first_now - timedelta(minutes=1),
         )
@@ -718,27 +694,23 @@ class TestUpdateCurrentActivitiesEdgeCases:
             allow_write.set()
             await asyncio.gather(first_flush, second_flush)
 
-        mock_update.assert_awaited_once()
-        assert activity_tracker.current_activities[user_id] == ("Dota 2", first_now)
+        assert [call.args[2] for call in mock_update.await_args_list] == [60, 5]
+        assert activity_tracker.current_activities[user_id] == _GameSession(
+            "Dota 2", second_now, qualified=True
+        )
 
-    @pytest.mark.asyncio
+    @freeze_time("2026-09-10 12:00:00+00:00", real_asyncio=True)
     async def test_update_current_activities_final_save(self, mock_bot):
-        """Тест update_current_activities с final_save=True."""
-        activity_tracker = ActivityTracker(mock_bot)
+        tracker = ActivityTracker(mock_bot)
+        tracker.current_activities[123] = _GameSession(
+            "Test Game", datetime.now(UTC) - timedelta(minutes=30)
+        )
+        with patch.object(tracker.data_manager, "update_activity") as save:
+            await tracker.update_current_activities(final_save=True)
+            await tracker.update_current_activities(final_save=True)
 
-        user_id = 123456789
-        game_name = "Test Game"
-        start_time = datetime.now(UTC) - timedelta(minutes=30)
-        activity_tracker.current_activities[user_id] = (game_name, start_time)
-
-        with patch.object(activity_tracker.data_manager, "update_activity") as mock_update:
-            await activity_tracker.update_current_activities(final_save=True)
-
-            # Проверяем, что update_activity был вызван (может быть несколько раз из-за asyncio.gather)
-            assert mock_update.call_count >= 1
-
-            # Проверяем, что время в памяти НЕ было обновлено (final_save=True)
-            assert activity_tracker.current_activities[user_id][1] == start_time
+        save.assert_awaited_once_with(123, "Test Game", 1800, target_date=date(2026, 9, 10))
+        assert not tracker.current_activities
 
 
 class TestScanAllUsersActivity:
@@ -829,7 +801,7 @@ class TestScanAllUsersActivity:
             await activity_tracker.scan_all_users_activity()
 
             assert mock_user.id in activity_tracker.current_activities
-            assert activity_tracker.current_activities[mock_user.id][0] == "Test Game"
+            assert activity_tracker.current_activities[mock_user.id].game == "Test Game"
 
     @pytest.mark.asyncio
     async def test_scan_all_users_activity_error_handling(self, mock_bot):
@@ -1113,7 +1085,9 @@ class TestOnPresenceUpdateComplexScenarios:
         """При смене игры предыдущая сессия сохраняется до начала новой."""
         tracker = ActivityTracker(mock_bot)
         now = datetime.now(UTC)
-        tracker.current_activities[mock_member.id] = ("Old Game", now - timedelta(minutes=30))
+        tracker.current_activities[mock_member.id] = _GameSession(
+            "Old Game", now - timedelta(minutes=30)
+        )
         before = MagicMock(spec=discord.Member, id=mock_member.id, bot=False)
         before.activities = [discord.Game("Old Game")]
         mock_member.bot = False
@@ -1127,14 +1101,14 @@ class TestOnPresenceUpdateComplexScenarios:
         save.assert_awaited_once_with(
             mock_member.id, "Old Game", 1800, target_date=date(2026, 9, 10)
         )
-        assert tracker.current_activities == {mock_member.id: ("New Game", now)}
+        assert tracker.current_activities == {mock_member.id: _GameSession("New Game", now)}
 
     @freeze_time("2026-09-10 12:00:00+00:00", real_asyncio=True)
     async def test_on_presence_update_short_session(self, mock_bot, mock_member):
         """Пятисекундная сессия закрывается без записи в базу."""
         tracker = ActivityTracker(mock_bot)
         start = datetime.now(UTC) - timedelta(seconds=5)
-        tracker.current_activities[mock_member.id] = ("Short Game", start)
+        tracker.current_activities[mock_member.id] = _GameSession("Short Game", start)
         before = MagicMock(spec=discord.Member, id=mock_member.id, bot=False)
         before.activities = [discord.Game("Short Game")]
         mock_member.bot = False
@@ -1161,7 +1135,7 @@ class TestOnMemberRemove:
         user_id = 384486431680364545
         game_name = "Clair Obscur: Expedition 33"
         start_time = datetime.now(UTC) - timedelta(minutes=10)
-        activity_tracker.current_activities[user_id] = (game_name, start_time)
+        activity_tracker.current_activities[user_id] = _GameSession(game_name, start_time)
 
         # Настраиваем пороги
         mock_bot.settings.timeouts.activity_min_record = 10
@@ -1179,7 +1153,6 @@ class TestOnMemberRemove:
             # Сессия удалена из памяти
             assert user_id not in activity_tracker.current_activities
 
-            # update_activity вызван через create_task
             mock_update.assert_called_once()
             args = mock_update.call_args[0]
             assert args[0] == user_id
@@ -1210,7 +1183,7 @@ class TestOnMemberRemove:
         member.id = 111111111
 
         # Добавляем фиктивную сессию для бота (не должно быть в реальности)
-        activity_tracker.current_activities[111111111] = ("Bot Game", datetime.now(UTC))
+        activity_tracker.current_activities[111111111] = _GameSession("Bot Game", datetime.now(UTC))
 
         await activity_tracker.on_member_remove(member)
 
@@ -1225,7 +1198,7 @@ class TestOnMemberRemove:
         user_id = 123456789
         game_name = "Quick Game"
         start_time = datetime.now(UTC) - timedelta(seconds=3)
-        activity_tracker.current_activities[user_id] = (game_name, start_time)
+        activity_tracker.current_activities[user_id] = _GameSession(game_name, start_time)
 
         mock_bot.settings.timeouts.activity_min_record = 10
         mock_bot.settings.timeouts.activity_max_record = 43200
@@ -1254,7 +1227,7 @@ class TestStaleSessionCleanup:
         stale_user_id = 384486431680364545
         game_name = "Ghost Game"
         start_time = datetime.now(UTC) - timedelta(minutes=10)
-        activity_tracker.current_activities[stale_user_id] = (game_name, start_time)
+        activity_tracker.current_activities[stale_user_id] = _GameSession(game_name, start_time)
 
         mock_bot.settings.timeouts.activity_min_record = 10
         mock_bot.settings.timeouts.activity_max_record = 43200
@@ -1269,3 +1242,346 @@ class TestStaleSessionCleanup:
 
             assert stale_user_id not in activity_tracker.current_activities
             mock_update.assert_awaited_once()
+
+
+def _member(game: str | None, uid: int = 1):
+    return SimpleNamespace(
+        id=uid, name="Test", roles=[], bot=False, activities=[discord.Game(game)] if game else []
+    )
+
+
+@pytest.fixture
+def live_tracker(mock_bot, monkeypatch):
+    monkeypatch.setattr("cogs.activity.moscow_today", lambda: date(2026, 9, 10))
+    guild = mock_bot.guilds[0]
+    guild.unavailable = False
+    guild.members = [_member("Dota 2")]
+    guild.get_member.side_effect = lambda uid: next((m for m in guild.members if m.id == uid), None)
+    mock_bot.is_ready.return_value = True
+    mock_bot.wait_until_ready = AsyncMock()
+    tracker = ActivityTracker(mock_bot)
+    tracker.data_manager.update_activity = AsyncMock()
+    return tracker, guild, tracker.data_manager.update_activity
+
+
+class TestReconnect:
+    @pytest.mark.parametrize("connected", [True, False])
+    async def test_cog_load_scans_only_when_already_connected(self, live_tracker, connected):
+        tracker, _, _ = live_tracker
+        tracker.bot.is_ready.return_value = connected
+        await tracker.cog_load()
+        assert bool(tracker.current_activities) is connected
+        assert tracker.reports_ready is connected
+
+    async def test_snapshot_is_taken_before_waiting_for_a_previous_write(self, live_tracker):
+        tracker, guild, save = live_tracker
+        start = datetime(2026, 9, 10, 12, tzinfo=UTC)
+        with patch("cogs.activity.datetime", wraps=datetime) as clock:
+            async with tracker._activity_lock:
+                clock.now.return_value = start
+                scan = asyncio.create_task(tracker.on_ready())
+                await asyncio.sleep(0)
+                clock.now.return_value += timedelta(seconds=20)
+                guild.members = [_member(None)]
+                stop = asyncio.create_task(
+                    tracker.on_presence_update(_member("Dota 2"), _member(None))
+                )
+                await asyncio.sleep(0)
+            await asyncio.gather(scan, stop)
+        save.assert_awaited_once_with(1, "Dota 2", 20, target_date=start.date())
+        assert not tracker.current_activities
+
+    async def test_server_outage_while_waiting_for_a_previous_write(self, live_tracker):
+        tracker, guild, save = live_tracker
+        with patch("cogs.activity.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 9, 10, 12, tzinfo=UTC)
+            await tracker.on_ready()
+            async with tracker._activity_lock:
+                clock.now.return_value += timedelta(seconds=20)
+                lost = asyncio.create_task(tracker.on_guild_unavailable(guild))
+                await asyncio.sleep(0)
+                clock.now.return_value += timedelta(seconds=90)
+                restored = asyncio.create_task(tracker.on_guild_available(guild))
+                await asyncio.sleep(0)
+            await asyncio.gather(lost, restored)
+            assert tracker.current_activities == {1: _GameSession("Dota 2", clock.now.return_value)}
+            assert tracker.reports_ready
+        save.assert_awaited_once_with(1, "Dota 2", 20, target_date=date(2026, 9, 10))
+
+    async def test_guild_recovery_cannot_clear_a_later_disconnect(self, live_tracker):
+        tracker, guild, save = live_tracker
+        start = datetime(2026, 9, 10, 12, tzinfo=UTC)
+        with patch("cogs.activity.datetime", wraps=datetime) as clock:
+            clock.now.return_value = start
+            await tracker.on_guild_unavailable(guild)
+            async with tracker._activity_lock:
+                restored = asyncio.create_task(tracker.on_guild_available(guild))
+                await asyncio.sleep(0)
+                clock.now.return_value += timedelta(seconds=15)
+                disconnected = asyncio.create_task(tracker.on_disconnect())
+                await asyncio.sleep(0)
+            await asyncio.gather(restored, disconnected)
+            assert tracker._disconnected_at == start + timedelta(seconds=15)
+            assert not tracker.reports_ready
+            clock.now.return_value += timedelta(minutes=5)
+            await tracker.update_current_activities()
+
+        save.assert_awaited_once_with(1, "Dota 2", 15, target_date=start.date())
+
+    async def test_replayed_rapid_return_with_mutated_member_still_breaks_game(self, live_tracker):
+        tracker, guild, save = live_tracker
+        start = datetime(2026, 9, 10, 12, tzinfo=UTC)
+        with patch("cogs.activity.datetime", wraps=datetime) as clock:
+            clock.now.return_value = start
+            await tracker.on_ready()
+            clock.now.return_value += timedelta(seconds=20)
+            await tracker.on_disconnect()
+            clock.now.return_value += timedelta(seconds=75)
+            latest = guild.members[0]
+            await tracker.on_presence_update(_member("Dota 2"), latest)
+            await tracker.on_presence_update(_member(None), latest)
+            await tracker.on_resumed()
+            assert tracker.current_activities == {1: _GameSession("Dota 2", clock.now.return_value)}
+        save.assert_awaited_once_with(1, "Dota 2", 20, target_date=start.date())
+
+    @pytest.mark.parametrize("game", [None, "Dota 2", "CS2"])
+    async def test_full_ready_excludes_unknown_gap_and_stops_stale_game(self, live_tracker, game):
+        tracker, guild, save = live_tracker
+        start = datetime(2026, 9, 10, 12, tzinfo=UTC)
+        with patch("cogs.activity.datetime", wraps=datetime) as clock:
+            clock.now.return_value = start
+            await tracker.on_ready()
+            clock.now.return_value += timedelta(seconds=40)
+            await tracker.on_disconnect()
+            clock.now.return_value += timedelta(seconds=300)
+            await tracker.on_disconnect()
+            assert not tracker.reports_ready
+            await tracker.update_current_activities()
+            clock.now.return_value += timedelta(seconds=300)
+            await tracker.update_current_activities()
+            save.assert_awaited_once_with(1, "Dota 2", 40, target_date=start.date())
+
+            guild.members = [_member(game)]
+            connected = clock.now.return_value
+            await tracker.on_ready()
+            assert tracker.reports_ready
+            if game:
+                assert tracker.current_activities == {1: _GameSession(game, connected)}
+            else:
+                assert not tracker.current_activities
+            for _ in range(3):
+                clock.now.return_value += timedelta(seconds=300)
+                await tracker.update_current_activities()
+
+        assert [c.args for c in save.await_args_list] == [(1, "Dota 2", 40)] + (
+            [(1, game, 300)] * 3 if game else []
+        )
+
+    @pytest.mark.parametrize("resumed", [False, True])
+    async def test_resume_keeps_only_continuous_sessions(self, live_tracker, resumed):
+        tracker, guild, save = live_tracker
+        start = datetime(2026, 9, 10, 12, tzinfo=UTC)
+        with patch("cogs.activity.datetime", wraps=datetime) as clock:
+            clock.now.return_value = start
+            await tracker.on_ready()
+            clock.now.return_value += timedelta(seconds=20)
+            await tracker.on_disconnect()
+            clock.now.return_value += timedelta(seconds=30)
+            if resumed:
+                await tracker.on_resumed()
+            else:
+                await tracker.on_ready()
+            clock.now.return_value += timedelta(seconds=15)
+            await tracker.on_presence_update(_member("Dota 2"), _member(None))
+
+        assert [c.args[2] for c in save.await_args_list] == ([65] if resumed else [20, 15])
+
+    @pytest.mark.parametrize("next_game", ["Dota 2", "CS2", None])
+    async def test_replayed_exit_cuts_off_old_session(self, live_tracker, next_game):
+        tracker, guild, save = live_tracker
+        start = datetime(2026, 9, 10, 12, tzinfo=UTC)
+        with patch("cogs.activity.datetime", wraps=datetime) as clock:
+            clock.now.return_value = start
+            await tracker.on_ready()
+            clock.now.return_value += timedelta(seconds=20)
+            await tracker.on_disconnect()
+            clock.now.return_value += timedelta(seconds=90)
+            await tracker.on_presence_update(_member("Dota 2"), _member(None))
+            await tracker.on_presence_update(_member(None), _member(next_game))
+            assert not tracker.current_activities
+            guild.members = [_member(next_game)]
+            await tracker.on_resumed()
+            clock.now.return_value += timedelta(seconds=11)
+            await tracker.update_current_activities()
+
+        expected = [(1, "Dota 2", 20)]
+        if next_game:
+            expected.append((1, next_game, 11))
+        assert [c.args for c in save.await_args_list] == expected
+
+    async def test_guild_outage_and_disconnect_do_not_restart_early(self, live_tracker):
+        tracker, guild, save = live_tracker
+        start = datetime(2026, 9, 10, 12, tzinfo=UTC)
+        with patch("cogs.activity.datetime", wraps=datetime) as clock:
+            clock.now.return_value = start
+            await tracker.on_ready()
+            clock.now.return_value += timedelta(seconds=60)
+            await tracker.on_disconnect()
+            clock.now.return_value += timedelta(seconds=30)
+            guild.unavailable = True
+            await tracker.on_guild_unavailable(guild)
+            assert not tracker.current_activities and not tracker.reports_ready
+            clock.now.return_value += timedelta(seconds=120)
+            guild.unavailable = False
+            await tracker.on_guild_available(guild)
+            assert not tracker.current_activities
+            clock.now.return_value += timedelta(seconds=20)
+            await tracker.on_resumed()
+            assert tracker.current_activities == {1: _GameSession("Dota 2", clock.now.return_value)}
+            assert tracker.reports_ready
+        save.assert_awaited_once_with(1, "Dota 2", 60, target_date=start.date())
+
+    async def test_server_returns_without_a_new_gateway_session(self, live_tracker):
+        tracker, guild, save = live_tracker
+        start = datetime(2026, 9, 10, 12, tzinfo=UTC)
+        with patch("cogs.activity.datetime", wraps=datetime) as clock:
+            clock.now.return_value = start
+            await tracker.on_ready()
+            clock.now.return_value += timedelta(seconds=20)
+            guild.unavailable = True
+            await tracker.on_guild_unavailable(guild)
+            assert not tracker.reports_ready
+            clock.now.return_value += timedelta(seconds=60)
+            guild.unavailable = False
+            guild.members = [_member("CS2")]
+            await tracker.on_guild_available(guild)
+            assert tracker.reports_ready
+            assert tracker.current_activities == {1: _GameSession("CS2", clock.now.return_value)}
+        save.assert_awaited_once_with(1, "Dota 2", 20, target_date=start.date())
+
+
+class TestSessionBoundaries:
+    @pytest.mark.parametrize("end_event", ["stop", "leave", "switch", "shutdown"])
+    async def test_qualified_tail_counts_once_and_new_session_starts_fresh(
+        self, live_tracker, end_event
+    ):
+        tracker, guild, save = live_tracker
+        start = datetime(2026, 9, 10, 12, tzinfo=UTC)
+        with patch("cogs.activity.datetime", wraps=datetime) as clock:
+            clock.now.return_value = start
+            await tracker.on_ready()
+            clock.now.return_value += timedelta(seconds=6)
+            await tracker.update_current_activities()
+            save.assert_not_awaited()
+            clock.now.return_value += timedelta(seconds=4, milliseconds=800)
+            await tracker.update_current_activities()
+            assert tracker.current_activities[1].cursor == start + timedelta(seconds=10)
+            clock.now.return_value += timedelta(seconds=5, milliseconds=400)
+            if end_event == "leave":
+                await tracker.on_member_remove(_member("Dota 2"))
+            elif end_event == "shutdown":
+                await tracker.cog_unload()
+            elif end_event == "switch":
+                await tracker.on_presence_update(_member("Dota 2"), _member("CS2"))
+                await tracker.on_presence_update(_member("Dota 2"), _member("CS2"))
+                clock.now.return_value += timedelta(seconds=5)
+                await tracker.on_presence_update(_member("CS2"), _member(None))
+            else:
+                await tracker.on_presence_update(_member("Dota 2"), _member(None))
+                await tracker.on_presence_update(_member("Dota 2"), _member(None))
+        assert [c.args for c in save.await_args_list] == [(1, "Dota 2", 10), (1, "Dota 2", 6)]
+        assert not tracker.current_activities
+
+    async def test_midnight_waits_for_threshold_and_failed_write(self, live_tracker):
+        tracker, guild, save = live_tracker
+        start = datetime(2026, 12, 31, 20, 59, 55, tzinfo=UTC)
+        with (
+            patch("cogs.activity.datetime", wraps=datetime) as clock,
+            patch("cogs.activity.moscow_today", return_value=date(2027, 1, 1)),
+        ):
+            clock.now.return_value = start
+            await tracker.on_ready()
+            clock.now.return_value += timedelta(seconds=5)
+            await tracker.update_current_activities()
+            assert not tracker.reports_ready
+            save.assert_not_awaited()
+            save.side_effect = [None, RuntimeError("db"), None]
+            clock.now.return_value += timedelta(seconds=5)
+            await tracker.update_current_activities()
+            assert not tracker.reports_ready
+            await tracker.update_current_activities()
+            assert tracker.reports_ready
+        assert save.await_args_list == [
+            ((1, "Dota 2", 5), {"target_date": date(2026, 12, 31)}),
+            ((1, "Dota 2", 5), {"target_date": date(2027, 1, 1)}),
+            ((1, "Dota 2", 5), {"target_date": date(2027, 1, 1)}),
+        ]
+
+    async def test_report_waits_for_midnight_tail_after_slow_periodic_write(self, live_tracker):
+        from utils.activity.reports import run_automatic_daily_report
+
+        tracker, _, save = live_tracker
+        tracker.report_delivery = None
+        tracker.data_manager.get_pending_daily_dates = AsyncMock(return_value=[])
+        tracker.data_manager.transfer_daily_to_monthly = AsyncMock(return_value=True)
+        midnight = datetime(2026, 12, 31, 21, tzinfo=UTC)
+        yesterday = date(2026, 12, 31)
+        with (
+            patch("cogs.activity.datetime", wraps=datetime) as clock,
+            patch("cogs.activity.moscow_today", return_value=date(2027, 1, 1)),
+            patch("utils.activity.reports.datetime", wraps=datetime) as reports_clock,
+            patch("utils.activity.reports.send_daily_report", return_value=True) as send,
+        ):
+            clock.now.return_value = midnight - timedelta(seconds=302)
+            await tracker.on_ready()
+            clock.now.return_value = midnight - timedelta(seconds=2)
+            await tracker.update_current_activities()
+            clock.now.return_value = midnight + timedelta(seconds=2)
+            reports_clock.now.return_value = clock.now.return_value.astimezone(MOSCOW_TZ)
+
+            await run_automatic_daily_report(tracker, flush=False)
+            send.assert_not_awaited()
+            tracker.data_manager.transfer_daily_to_monthly.assert_not_awaited()
+
+            await run_automatic_daily_report(tracker)
+            send.assert_awaited_once()
+            assert send.await_args.args[0] == yesterday
+            tracker.data_manager.transfer_daily_to_monthly.assert_awaited_once_with(yesterday)
+        assert save.await_args_list == [
+            ((1, "Dota 2", 300), {"target_date": yesterday}),
+            ((1, "Dota 2", 2), {"target_date": yesterday}),
+            ((1, "Dota 2", 2), {"target_date": date(2027, 1, 1)}),
+        ]
+
+    @pytest.mark.parametrize(("microseconds", "ready"), [(1_000_000, False), (999_999, True)])
+    def test_only_whole_unpaid_seconds_delay_a_qualified_session_report(
+        self, live_tracker, microseconds, ready
+    ):
+        tracker, _, _ = live_tracker
+        midnight = datetime(2026, 9, 9, 21, tzinfo=UTC)
+        cursor = midnight - timedelta(microseconds=microseconds)
+        tracker.current_activities[1] = _GameSession("Dota 2", cursor, qualified=True)
+        assert tracker.reports_ready is ready
+
+    async def test_cancelled_flush_waits_for_first_committed_interval(self, live_tracker):
+        tracker, guild, save = live_tracker
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def wait_for_commit(*args, **kwargs):
+            started.set()
+            await release.wait()
+
+        save.side_effect = wait_for_commit
+        day = date(2026, 12, 31)
+        tracker._pending_activity = {(1, "A", day): 20, (2, "B", day): 40}
+        writing = asyncio.create_task(tracker.update_current_activities())
+        await asyncio.wait_for(started.wait(), timeout=1)
+        writing.cancel()
+        retry = asyncio.create_task(tracker.update_current_activities())
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await writing
+        await retry
+        assert [c.args for c in save.await_args_list] == [(1, "A", 20), (2, "B", 40)]
+        assert not tracker._pending_activity

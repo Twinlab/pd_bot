@@ -37,6 +37,7 @@ def report_cog(path):
         bot=bot,
         data_manager=manager,
         report_delivery=ScheduledDelivery(path),
+        reports_ready=True,
         update_current_activities=AsyncMock(),
     ), channel
 
@@ -133,3 +134,36 @@ async def test_first_activation_does_not_publish_old_archive(tmp_path):
         await run_automatic_monthly_report(cog)
     channel.send.assert_not_awaited()
     assert cog.data_manager.transfer_daily_to_monthly.await_count == 2
+
+
+async def test_reports_wait_for_recorded_intervals_and_available_server(tmp_path):
+    cog, channel = report_cog(tmp_path / "reports.json")
+
+    async def failed_flush():
+        cog.reports_ready = False
+
+    with freeze_time("2026-10-29 15:00:00") as clock:
+        await cog.report_delivery.activation_time()
+        clock.move_to("2026-11-01 12:00:00")
+        cog.update_current_activities.side_effect = failed_flush
+        await run_automatic_daily_report(cog)
+        await run_automatic_daily_report(cog, flush=False)
+        await run_automatic_monthly_report(cog)
+
+        channel.send.assert_not_awaited()
+        cog.data_manager.get_daily_stats.assert_not_awaited()
+        cog.data_manager.get_aggregated_monthly_stats.assert_not_awaited()
+        cog.data_manager.transfer_daily_to_monthly.assert_not_awaited()
+
+        clock.tick(300)
+        cog.reports_ready = True
+        await run_automatic_daily_report(cog, flush=False)
+        await run_automatic_monthly_report(cog)
+        await run_automatic_daily_report(cog, flush=False)
+        await run_automatic_monthly_report(cog)
+
+    assert channel.send.await_count == 2
+    cog.data_manager.get_daily_stats.assert_awaited_once_with(date(2026, 10, 31), strict=True)
+    cog.data_manager.get_aggregated_monthly_stats.assert_awaited_once_with(
+        2026, 10, strict=True, include_pending=True
+    )

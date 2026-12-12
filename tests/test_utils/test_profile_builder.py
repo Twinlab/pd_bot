@@ -1,12 +1,15 @@
 """Тесты сборщика данных интерактивного профиля."""
 
-from datetime import UTC, datetime
+import asyncio
+from contextlib import nullcontext
+from datetime import UTC, date, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from utils.activity_data_manager import ActivityDataManager
+from utils.models import DailyActivity, DailyUserStats
 from utils.profile.builder import (
     ProfilePeriod,
     ProfileStatsBuilder,
@@ -111,7 +114,10 @@ class TestProfileStatsBuilder:
         )
         period = ProfilePeriod("month", 2026, 7)
 
-        with patch("utils.profile.builder.get_settings", return_value=_settings()):
+        with (
+            patch("utils.profile.builder.get_settings", return_value=_settings()),
+            patch("utils.profile.builder.in_transaction", return_value=nullcontext()),
+        ):
             stats = await builder.build_stats(
                 user_id=1,
                 period=period,
@@ -191,3 +197,83 @@ class TestProfileStatsBuilder:
         assert accounts.dota_ids == (12345,)
         assert accounts.faceit[0].player_id == "faceit-id"
         assert accounts.faceit[0].nickname == "Player One"
+
+
+async def test_profile_reads_one_snapshot_while_midnight_transfer_waits(stats_db) -> None:
+    day = date(2026, 12, 31)
+    await DailyActivity.create(
+        date=day.isoformat(), discord_user_id=42, game_name="Dota 2", seconds_played_today=600
+    )
+    await DailyUserStats.create(
+        date=day.isoformat(), discord_user_id=42, messages=15, voice_seconds=300
+    )
+    builder = ProfileStatsBuilder()
+    monthly = builder.activity_manager.get_monthly_stats
+    daily = builder.activity_manager.get_daily_stats_by_prefix
+    monthly_read = asyncio.Event()
+    transfer_started = asyncio.Event()
+
+    async def read_month(*args):
+        result = await monthly(*args)
+        monthly_read.set()
+        return result
+
+    async def read_day(*args):
+        await transfer_started.wait()
+        return await daily(*args)
+
+    async def transfer() -> None:
+        await monthly_read.wait()
+        transfer_started.set()
+        assert await builder.activity_manager.transfer_daily_to_monthly(day)
+        assert await builder.user_stats_manager.transfer_daily_to_monthly(day)
+
+    period = ProfilePeriod("month", 2026, 12)
+    with (
+        patch.object(builder.activity_manager, "get_monthly_stats", side_effect=read_month),
+        patch.object(builder.activity_manager, "get_daily_stats_by_prefix", side_effect=read_day),
+    ):
+        async with asyncio.timeout(5):
+            stats, _ = await asyncio.gather(
+                builder.build_stats(user_id=42, period=period), transfer()
+            )
+    assert (stats.messages, stats.voice_seconds, stats.top_games) == (
+        15,
+        300,
+        [("Dota 2", 600)],
+    )
+    assert await builder.build_stats(user_id=42, period=period) == stats
+
+
+@pytest.mark.parametrize("source", ["games", "messages"])
+async def test_first_two_increments_during_archive_are_both_in_profile(stats_db, source) -> None:
+    """Перенос между созданием строки и обработкой конфликта не теряет вторую запись."""
+    day = date(2026, 12, 31)
+    builder = ProfileStatsBuilder()
+    if source == "games":
+        manager = builder.activity_manager
+        first = manager.update_activity(42, "Dota 2", 60, target_date=day)
+        second = manager.update_activity(42, "Dota 2", 40, target_date=day)
+    else:
+        manager = builder.user_stats_manager
+        first = manager.add_voice_seconds(42, 60, target_date=day)
+        second = manager.add_message(42, target_date=day)
+
+    async with asyncio.timeout(5):
+        # Оба запроса встают в очередь SQLite перед переносом. Если запись
+        # разбита на UPDATE и INSERT, перенос может опередить повторный UPDATE.
+        async with stats_db.acquire_connection():
+            writes = asyncio.gather(first, second)
+            await asyncio.sleep(0)
+        async with stats_db.acquire_connection():
+            transfer = asyncio.create_task(manager.transfer_daily_to_monthly(day))
+            await asyncio.sleep(0)
+        await writes
+        assert await transfer
+        assert await manager.transfer_daily_to_monthly(day)
+
+    stats = await builder.build_stats(user_id=42, period=ProfilePeriod("year", 2026))
+    if source == "games":
+        assert stats.top_games == [("Dota 2", 100)]
+    else:
+        assert (stats.messages, stats.voice_seconds) == (1, 60)

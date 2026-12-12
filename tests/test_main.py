@@ -105,13 +105,76 @@ async def test_failed_extension_stops_loading(bot: main.MyBot, failed: str) -> N
     assert load.await_args == call(failed)
 
 
+async def test_login_initializes_client_before_extensions_and_sync(bot: main.MyBot) -> None:
+    """Запускает настоящие задачи статистики с имитацией входа и первого READY."""
+    from cogs.activity import ActivityTracker
+    from cogs.user_stats import UserStatsTracker
+
+    reports_started = asyncio.Event()
+    voice_started = asyncio.Event()
+
+    async def load(client: main.MyBot) -> None:
+        assert client.user is not None and client.user.id == 42
+        await client.add_cog(ActivityTracker(client))
+        await client.add_cog(UserStatsTracker(client))
+
+    async def sync() -> list:
+        assert bot.get_cog("ActivityTracker") is not None
+        assert bot.get_cog("UserStatsTracker") is not None
+        await asyncio.sleep(0)
+        return []
+
+    account = {"id": "42", "username": "PD", "discriminator": "0", "avatar": None, "bot": True}
+    app = MagicMock(id=42, interactions_endpoint_url=None)
+    with (
+        patch.object(bot.http, "static_login", return_value=account),
+        patch.object(bot, "application_info", return_value=app),
+        patch("main.load_cogs", side_effect=load),
+        patch.object(bot.tree, "sync", side_effect=sync) as sync_commands,
+        patch("cogs.activity.run_automatic_daily_report") as daily,
+        patch(
+            "cogs.activity.run_automatic_monthly_report",
+            side_effect=lambda *args: reports_started.set(),
+        ) as monthly,
+        patch.object(
+            UserStatsTracker, "_flush_active", side_effect=lambda **kwargs: voice_started.set()
+        ) as voice,
+    ):
+        try:
+            async with asyncio.timeout(3):
+                await bot.login("fake_token")
+                sync_commands.assert_awaited_once()
+                daily.assert_not_awaited()
+                monthly.assert_not_awaited()
+                voice.assert_not_awaited()
+                bot._handle_ready()
+                await asyncio.gather(reports_started.wait(), voice_started.wait())
+            daily.assert_awaited_once()
+            monthly.assert_awaited_once()
+            voice.assert_awaited_once_with(restart=True)
+        finally:
+            await bot.close()
+
+
+async def test_failed_load_does_not_publish_partial_command_tree(bot: main.MyBot) -> None:
+    with (
+        patch("main.load_cogs", side_effect=RuntimeError("broken extension")),
+        patch.object(bot.tree, "sync") as sync,
+        pytest.raises(RuntimeError, match="broken extension"),
+    ):
+        await bot.setup_hook()
+    sync.assert_not_awaited()
+
+
 async def test_global_sync_when_no_guild_id(bot: main.MyBot) -> None:
     with (
+        patch("main.load_cogs") as load,
         patch.object(bot.tree, "sync", return_value=[]) as sync,
         patch.object(bot.tree, "copy_global_to") as copy,
         patch.object(bot.tree, "clear_commands") as clear,
     ):
         await bot.setup_hook()
+    load.assert_awaited_once_with(bot)
     sync.assert_awaited_once_with()
     copy.assert_not_called()
     clear.assert_not_called()
@@ -121,6 +184,7 @@ async def test_guild_scoped_sync_when_guild_id_set(bot: main.MyBot) -> None:
     bot.settings.guild_id = 123456789
     guild = discord.Object(id=bot.settings.guild_id)
     with (
+        patch("main.load_cogs"),
         patch.object(bot.tree, "sync", return_value=[]) as sync,
         patch.object(bot.tree, "copy_global_to") as copy,
         patch.object(bot.tree, "clear_commands") as clear,
@@ -132,7 +196,7 @@ async def test_guild_scoped_sync_when_guild_id_set(bot: main.MyBot) -> None:
 
 
 async def test_sync_handles_error(bot: main.MyBot, caplog: pytest.LogCaptureFixture) -> None:
-    with patch.object(bot.tree, "sync", side_effect=RuntimeError("boom")):
+    with patch("main.load_cogs"), patch.object(bot.tree, "sync", side_effect=RuntimeError("boom")):
         await bot.setup_hook()
     assert "Не удалось синхронизировать команды: boom" in caplog.messages
 
@@ -148,7 +212,6 @@ async def test_startup_and_shutdown_order(
         patch("main._install_shutdown_handlers", return_value=[]),
         patch("main.initialize_database") as database,
         patch("main.prune_expired_cache") as prune,
-        patch("main.load_cogs") as load,
         patch("main._shutdown_resources") as shutdown,
     ):
         client = create_bot.return_value
@@ -156,7 +219,6 @@ async def test_startup_and_shutdown_order(
         events = MagicMock()
         events.attach_mock(database, "database")
         events.attach_mock(prune, "prune")
-        events.attach_mock(load, "load")
         events.attach_mock(client.start, "start")
         events.attach_mock(client.close, "close")
         events.attach_mock(shutdown, "shutdown")
@@ -175,7 +237,7 @@ async def test_startup_and_shutdown_order(
     opened = fail_at != "database"
     expected = [call.database()]
     if opened:
-        expected.extend([call.prune(), call.load(client), call.start(settings.bot_token)])
+        expected.extend([call.prune(), call.start(settings.bot_token)])
     expected.extend([call.close(), call.shutdown(opened)])
     assert events.mock_calls == expected
 

@@ -14,7 +14,7 @@ channels:
   role_reactions_default: 1366858138153910282
 
 timeouts:
-  activity_min_record: 10
+  activity_min_record: 10  # Минимальная длительность непрерывной игровой сессии (сек)
   activity_max_record: 172800
   activity_monthly_min_time: 1800
   activity_periodic_save: 300
@@ -197,7 +197,7 @@ activity:
 user_stats:
   count_while_muted: true     # Засчитывать время с выключенным микрофоном (человек слушает)
   min_humans_in_channel: 2    # Минимум живых участников в канале, иначе время не идёт
-  voice_min_record: 60        # Минимальная длительность сегмента для записи (сек)
+  voice_min_record: 60        # Минимальная длительность непрерывной голосовой сессии (сек)
   voice_max_record: 86400     # Верхний порог сегмента — защита от аномалий (сек)
   voice_periodic_save: 300    # Интервал периодического сохранения голоса (сек)
   top_limit: 5                # Сколько позиций показывать в топах wrapped

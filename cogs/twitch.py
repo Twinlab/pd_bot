@@ -116,9 +116,14 @@ class TwitchCog(commands.Cog):
         Инициализирует Twitch API и запускает фоновую задачу проверки статуса.
         """
         if self.twitch_api:
-            await self.twitch_api.initialize()
-            self.check_streams.change_interval(seconds=self.check_interval)
-            self.check_streams.start()
+            try:
+                await self.twitch_api.initialize()
+                self.check_streams.change_interval(seconds=self.check_interval)
+                self.check_streams.start()
+            except (asyncio.CancelledError, Exception):
+                # До завершения cog_load Discord ещё не зарегистрировал этот ког для выгрузки.
+                await self.twitch_api.close()
+                raise
         else:
             logger.warning(
                 "Twitch API не инициализирован. Фоновая задача проверки стримов не запущена."

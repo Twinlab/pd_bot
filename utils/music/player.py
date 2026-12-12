@@ -7,9 +7,9 @@ Lavalink передаёт ID заказчика вместе с треком ч�
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
 from typing import TYPE_CHECKING
 
+import aiohttp
 import discord
 import wavelink
 
@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
     from .ui import NowPlayingView
 
-_connect_task: asyncio.Task[None] | None = None
+_node_task: asyncio.Task[None] | None = None
 
 
 class MusicPlayer(wavelink.Player):
@@ -125,6 +125,13 @@ async def setup_node(bot: commands.Bot) -> None:
     Ожидание ``Pool.connect`` при загрузке кога задержало бы запуск всего бота
     на время повторных попыток подключения к недоступной ноде.
     """
+    global _node_task
+    while _node_task is not None and not _node_task.done():
+        if not _node_task.cancelling():
+            logger.info("Подключение к Lavalink уже запущено.")
+            return
+        await close_nodes()
+
     settings = getattr(bot, "settings", None)
     if settings is None:
         from config import get_settings
@@ -132,57 +139,51 @@ async def setup_node(bot: commands.Bot) -> None:
         settings = get_settings()
 
     cfg = settings.music.lavalink
-    inactive_timeout = settings.music.voice.inactive_timeout
+    if cfg.identifier in wavelink.Pool.nodes:
+        logger.info("Lavalink-нода %s уже зарегистрирована, пропускаем connect.", cfg.identifier)
+        return
 
     scheme = "https" if cfg.secure else "http"
     uri = f"{scheme}://{cfg.host}:{cfg.port}"
 
-    pool_nodes: dict[str, wavelink.Node] = wavelink.Pool.nodes  # type: ignore[assignment]
-    if cfg.identifier in pool_nodes:
-        logger.info("Lavalink-нода %s уже зарегистрирована, пропускаем connect.", cfg.identifier)
-        return
-
-    node = wavelink.Node(
-        identifier=cfg.identifier,
-        uri=uri,
-        password=cfg.password,
-        inactive_player_timeout=inactive_timeout,
-        client=bot,
-    )
-
-    async def _connect_in_background() -> None:
-        logger.info("Подключение к Lavalink-ноде %s (%s)...", cfg.identifier, uri)
+    async def run_node() -> None:
+        # Wavelink 3.5.2 закрывает WebSocket, но не HTTP-сессию. Она нужна и после
+        # возврата Pool.connect, поэтому владеем ей до отмены задачи в close_nodes.
         try:
-            await wavelink.Pool.connect(nodes=[node], client=bot)
-        except Exception as exc:  # pragma: no cover - сетевая инициализация
-            logger.error(
-                "Фоновое подключение к Lavalink упало: %s. "
-                "Музыкальные команды не будут работать, пока нода не появится.",
-                exc,
-                exc_info=True,
-            )
+            async with aiohttp.ClientSession() as session:
+                node = wavelink.Node(
+                    identifier=cfg.identifier,
+                    uri=uri,
+                    password=cfg.password,
+                    session=session,
+                    inactive_player_timeout=settings.music.voice.inactive_timeout,
+                    client=bot,
+                )
+                try:
+                    logger.info("Подключение к Lavalink-ноде %s (%s)...", cfg.identifier, uri)
+                    nodes = await wavelink.Pool.connect(nodes=[node], client=bot)
+                    if nodes.get(node.identifier) is node:
+                        await asyncio.Future[None]()
+                finally:
+                    # При неудачном подключении в пуле уже может быть чужая нода с тем же ID.
+                    await node.close(eject=wavelink.Pool.nodes.get(node.identifier) is node)
+        except Exception:
+            logger.exception("Ошибка при работе с Lavalink-нодой %s", cfg.identifier)
 
-    global _connect_task
-    if _connect_task is not None and not _connect_task.done():
-        logger.info("Подключение к Lavalink уже выполняется.")
-        return
-    _connect_task = asyncio.create_task(
-        _connect_in_background(),
-        name="wavelink-pool-connect",
-    )
+    _node_task = asyncio.create_task(run_node(), name="wavelink-node")
 
 
 async def close_nodes() -> None:
-    """Отменяет незавершённое подключение и закрывает все ноды Lavalink."""
-    global _connect_task
-    if _connect_task is not None and not _connect_task.done():
-        _connect_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await _connect_task
-    _connect_task = None
-
-    try:
-        await wavelink.Pool.close()
+    """Останавливает подключение и освобождает ноду для следующей загрузки кога."""
+    global _node_task
+    task = _node_task
+    if task is None:
+        return
+    if not task.done():
+        if not task.cancelling():
+            task.cancel()
+        # При таймауте выгрузки кога main повторно ждёт ту же очистку, не прерывая её.
+        await asyncio.shield(asyncio.gather(task, return_exceptions=True))
+    if _node_task is task:
+        _node_task = None
         logger.info("Lavalink-ноды закрыты.")
-    except Exception as exc:  # pragma: no cover - защитная обвязка
-        logger.warning("Ошибка при закрытии Lavalink-нод: %s", exc)

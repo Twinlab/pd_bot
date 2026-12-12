@@ -1,11 +1,16 @@
 """Тесты календарного разбиения временных интервалов."""
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from unittest.mock import patch
 
 import pytest
 
-from utils.time_utils import MOSCOW_TZ, moscow_today, split_interval_by_local_date
+from utils.time_utils import (
+    MOSCOW_TZ,
+    moscow_today,
+    session_checkpoint,
+    split_interval_by_local_date,
+)
 
 
 def test_moscow_today_uses_moscow_calendar_date() -> None:
@@ -54,3 +59,43 @@ def test_split_interval_rejects_naive_datetime() -> None:
             datetime(2026, 7, 24, 10, 0),
             datetime(2026, 7, 24, 10, 1),
         )
+
+
+@pytest.mark.parametrize(
+    ("seconds", "qualified", "credited"),
+    [
+        (-0.1, False, None),
+        (0.9, True, 0),
+        (59.99, False, 0),
+        (60, False, 60),
+        (3.99, True, 3),
+        (99.999, False, 99),
+        (100, True, None),
+    ],
+)
+def test_session_checkpoint_bounds(seconds: float, qualified: bool, credited: int | None) -> None:
+    start = datetime(2026, 12, 31, 20, 59, tzinfo=UTC)
+    result = session_checkpoint(
+        start, start + timedelta(seconds=seconds), minimum=60, maximum=100, qualified=qualified
+    )
+    assert result == (None if credited is None else start + timedelta(seconds=credited))
+
+
+def test_fractional_seconds_survive_repeated_saves_across_new_year() -> None:
+    start = datetime(2026, 12, 31, 20, 58, 59, 800000, tzinfo=UTC)
+    cursor = start
+    parts: list[tuple[date, int]] = []
+    for seconds in (30.4, 60.1, 60.9, 61.8, 63.2):
+        end = session_checkpoint(
+            cursor,
+            start + timedelta(seconds=seconds),
+            minimum=60,
+            maximum=300,
+            qualified=bool(parts),
+        )
+        assert end is not None
+        parts.extend(split_interval_by_local_date(cursor, end))
+        cursor = end
+    assert cursor == start + timedelta(seconds=63)
+    assert sum(value for day, value in parts if day == date(2026, 12, 31)) == 60
+    assert sum(value for day, value in parts if day == date(2027, 1, 1)) == 3

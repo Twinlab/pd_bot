@@ -48,7 +48,9 @@ def mock_player(monkeypatch: pytest.MonkeyPatch) -> MusicPlayer:
 
     channel = MagicMock(spec=discord.VoiceChannel)
     channel.name = "Voice"
-    monkeypatch.setattr(type(player), "channel", property(lambda self, _c=channel: _c), raising=False)
+    monkeypatch.setattr(
+        type(player), "channel", property(lambda self, _c=channel: _c), raising=False
+    )
 
     queue = MagicMock(spec=wavelink.Queue)
     queue.__len__ = lambda self: 0
@@ -56,6 +58,27 @@ def mock_player(monkeypatch: pytest.MonkeyPatch) -> MusicPlayer:
     queue.mode = wavelink.QueueMode.normal
     player.queue = queue
     return player
+
+
+async def test_cancelled_voice_disconnect_still_closes_node(cog, mock_player):
+    started = asyncio.Event()
+
+    async def disconnect() -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    cog.bot.guilds = [SimpleNamespace(voice_client=mock_player)]
+    async with asyncio.timeout(2):
+        with (
+            patch.object(mock_player, "disconnect", side_effect=disconnect),
+            patch("cogs.music.close_nodes", new_callable=AsyncMock) as close,
+        ):
+            task = asyncio.create_task(cog.cog_unload())
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            close.assert_awaited_once()
 
 
 async def test_track_selection_acknowledges_before_enqueue(
@@ -480,7 +503,9 @@ class TestCanonicalMusicPanel:
         ctx = self._context(mock_player)
         with (
             patch.object(cog, "_ensure_player", new=AsyncMock(return_value=mock_player)),
-            patch("wavelink.Playable.search", new=AsyncMock(return_value=[_track(), _track("Two")])),
+            patch(
+                "wavelink.Playable.search", new=AsyncMock(return_value=[_track(), _track("Two")])
+            ),
         ):
             await cog.play.callback.__wrapped__(cog, ctx, query="Song")
         view = ctx.send.call_args.kwargs["view"]

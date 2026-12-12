@@ -100,16 +100,16 @@ class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
 
     async def cog_unload(self) -> None:
         """Отключает плеер от голосового канала и закрывает Lavalink-ноду."""
-        guild = self.bot.guilds[0] if self.bot.guilds else None
-        if guild is not None:
-            vc = guild.voice_client
+        try:
+            guild = self.bot.guilds[0] if self.bot.guilds else None
+            vc = guild.voice_client if guild is not None else None
             if isinstance(vc, MusicPlayer):
-                try:
-                    await vc.disconnect()
-                    await finish_now_playing(vc, "⏹️ Плеер отключён", "Добавьте трек через `/play`.")
-                except Exception:  # pragma: no cover
-                    pass
-        await close_nodes()
+                await vc.disconnect()
+                await finish_now_playing(vc, "⏹️ Плеер отключён", "Добавьте трек через `/play`.")
+        except Exception:
+            logger.warning("Не удалось отключить плеер при выгрузке", exc_info=True)
+        finally:
+            await close_nodes()
 
     @commands.Cog.listener()
     async def on_wavelink_node_ready(self, payload: wavelink.NodeReadyEventPayload) -> None:

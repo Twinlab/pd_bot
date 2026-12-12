@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import discord
 import pytest
 import wavelink
@@ -146,116 +148,162 @@ class TestVoiceHandshake:
         player._dispatch_voice_update.assert_not_awaited()  # type: ignore[attr-defined]
 
 
-class TestSetupNode:
-    """``setup_node`` запускает фоновое подключение к Lavalink через wavelink.Pool.
+@pytest.fixture
+async def music_bot() -> AsyncIterator[MagicMock]:
+    """Отдельный жизненный цикл ноды в каждом тесте."""
+    bot = MagicMock()
+    bot.user.id = 42
+    bot.settings.music.lavalink = SimpleNamespace(
+        identifier="TEST", host="mock.invalid", port=4444, secure=False, password="pw"
+    )
+    bot.settings.music.voice.inactive_timeout = 300
+    try:
+        yield bot
+    finally:
+        await close_nodes()
 
-    Главная инвариантность: ``setup_node`` возвращает управление мгновенно,
-    не дожидаясь успешного коннекта. Это критично — иначе при недоступном
-    Lavalink бот висит на старте.
-    """
 
-    async def test_calls_pool_connect_with_settings(self) -> None:
-        import asyncio
+@pytest.fixture
+def socket() -> MagicMock:
+    """Сокет без внешней сети, ожидающий первого сообщения от Lavalink."""
+    ws = MagicMock(closed=False)
+    ws.receive = AsyncMock(side_effect=asyncio.Event().wait)
+    ws.close = AsyncMock()
+    return ws
 
-        bot = MagicMock()
-        bot.settings = MagicMock()
-        bot.settings.music.lavalink.host = "lava-host"
-        bot.settings.music.lavalink.port = 4444
-        bot.settings.music.lavalink.password = "pw"
-        bot.settings.music.lavalink.secure = False
-        bot.settings.music.lavalink.identifier = "MAIN"
-        bot.settings.music.voice.inactive_timeout = 300
 
-        with (
-            patch.object(wavelink.Pool, "nodes", {}, create=True),
-            patch.object(
-                wavelink.Pool, "connect", new=AsyncMock(return_value={"MAIN": MagicMock()})
-            ) as mock_connect,
-        ):
-            await setup_node(bot)
-            # Подключение уехало в task — даём ему квант чтобы запуститься.
+@pytest.mark.parametrize("secure,scheme", [(False, "http"), (True, "https")])
+async def test_connects_once_and_releases_node_on_unload(music_bot, socket, secure, scheme):
+    music_bot.settings.music.lavalink.secure = secure
+    with patch.object(
+        aiohttp.ClientSession, "ws_connect", new=AsyncMock(return_value=socket)
+    ) as ws:
+        await setup_node(music_bot)
+        await asyncio.sleep(0)
+        node = wavelink.Pool.get_node("TEST")
+        assert node.password == "pw"
+        assert node.client is music_bot
+        assert node.uri == f"{scheme}://mock.invalid:4444"
+        assert not node._session.closed
+        await setup_node(music_bot)
+        await asyncio.sleep(0)
+        ws.assert_awaited_once()
+
+        await close_nodes()
+        await close_nodes()
+        socket.close.assert_awaited_once()
+        assert node._session.closed
+        assert "TEST" not in wavelink.Pool.nodes
+
+        await setup_node(music_bot)
+        await asyncio.sleep(0)
+        replacement = wavelink.Pool.get_node("TEST")
+        assert replacement is not node
+        assert not replacement._session.closed
+
+
+async def test_registered_node_is_not_replaced_or_closed(music_bot):
+    other = MagicMock()
+    with (
+        patch.object(wavelink.Pool, "nodes", {"TEST": other}),
+        patch.object(wavelink, "Node") as ctor,
+    ):
+        await setup_node(music_bot)
+        await asyncio.sleep(0)
+        await close_nodes()
+    ctor.assert_not_called()
+    other.close.assert_not_called()
+
+
+async def test_immediate_shutdown_does_not_allocate_a_session(music_bot):
+    with patch.object(aiohttp, "ClientSession") as create:
+        await setup_node(music_bot)
+        await close_nodes()
+    create.assert_not_called()
+
+
+async def test_repeated_setup_during_connection_and_shutdown(music_bot):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hang(*, nodes, client):
+        started.set()
+        await release.wait()
+
+    with (
+        patch.object(wavelink.Pool, "connect", side_effect=hang) as connect,
+        patch.object(aiohttp, "ClientSession", wraps=aiohttp.ClientSession) as create,
+    ):
+        try:
+            async with asyncio.timeout(1):
+                await setup_node(music_bot)
+                await started.wait()
+                await setup_node(music_bot)
+                await close_nodes()
+        finally:
+            release.set()
+        create.assert_called_once()
+        connect.assert_awaited_once()
+        node = connect.await_args.kwargs["nodes"][0]
+        assert node._session.closed
+        assert "TEST" not in wavelink.Pool.nodes
+
+
+@pytest.mark.parametrize("error", [None, RuntimeError("connect")])
+async def test_failed_connection_closes_session_without_shutdown(music_bot, error):
+    # Pool.connect может перехватить отказ авторизации и вернуть пустой словарь.
+    with patch.object(wavelink.Pool, "connect", side_effect=error, return_value={}) as connect:
+        await setup_node(music_bot)
+        await asyncio.sleep(0)
+        node = connect.await_args.kwargs["nodes"][0]
+        assert node._session.closed
+
+
+async def test_close_failure_still_releases_session(music_bot):
+    with (
+        patch.object(wavelink.Pool, "connect", return_value={}) as connect,
+        patch.object(wavelink.Node, "close", side_effect=RuntimeError("close")) as close,
+    ):
+        await setup_node(music_bot)
+        await asyncio.sleep(0)
+        await close_nodes()
+        close.assert_awaited_once()
+        assert connect.await_args.kwargs["nodes"][0]._session.closed
+
+
+async def test_second_cleanup_and_reload_wait_for_interrupted_unload(music_bot, socket):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_close():
+        started.set()
+        await release.wait()
+
+    socket.close.side_effect = slow_close
+    with patch.object(
+        aiohttp.ClientSession, "ws_connect", new=AsyncMock(return_value=socket)
+    ) as ws:
+        await setup_node(music_bot)
+        await asyncio.sleep(0)
+        first = wavelink.Pool.get_node("TEST")
+        async with asyncio.timeout(2):
+            unloading = asyncio.create_task(close_nodes())
+            try:
+                await started.wait()
+                unloading.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await unloading
+                shutdown = asyncio.create_task(close_nodes())
+                reload_node = asyncio.create_task(setup_node(music_bot))
+                await asyncio.sleep(0)
+                assert not shutdown.done()
+                assert not reload_node.done()
+                assert not first._session.closed
+                ws.assert_awaited_once()
+            finally:
+                release.set()
+            await asyncio.gather(shutdown, reload_node)
             await asyncio.sleep(0)
-            assert mock_connect.called
-            kwargs = mock_connect.call_args.kwargs
-            nodes = kwargs["nodes"]
-            assert len(nodes) == 1
-            node = nodes[0]
-            assert node.identifier == "MAIN"
-            assert node.password == "pw"
-            assert node.uri == "http://lava-host:4444"
-
-    async def test_skips_if_node_already_registered(self) -> None:
-        import asyncio
-
-        bot = MagicMock()
-        bot.settings = MagicMock()
-        bot.settings.music.lavalink.identifier = "MAIN"
-        bot.settings.music.lavalink.host = "h"
-        bot.settings.music.lavalink.port = 1
-        bot.settings.music.lavalink.password = "p"
-        bot.settings.music.lavalink.secure = False
-        bot.settings.music.voice.inactive_timeout = 60
-
-        with (
-            patch.object(wavelink.Pool, "nodes", {"MAIN": MagicMock()}, create=True),
-            patch.object(wavelink.Pool, "connect", new=AsyncMock()) as mock_connect,
-        ):
-            await setup_node(bot)
-            await asyncio.sleep(0)
-            assert not mock_connect.called
-
-    async def test_secure_switches_scheme(self) -> None:
-        import asyncio
-
-        bot = MagicMock()
-        bot.settings = MagicMock()
-        bot.settings.music.lavalink.host = "remote"
-        bot.settings.music.lavalink.port = 443
-        bot.settings.music.lavalink.password = "pw"
-        bot.settings.music.lavalink.secure = True
-        bot.settings.music.lavalink.identifier = "REMOTE"
-        bot.settings.music.voice.inactive_timeout = 300
-
-        with (
-            patch.object(wavelink.Pool, "nodes", {}, create=True),
-            patch.object(wavelink.Pool, "connect", new=AsyncMock()) as mock_connect,
-        ):
-            await setup_node(bot)
-            await asyncio.sleep(0)
-            assert mock_connect.call_args.kwargs["nodes"][0].uri == "https://remote:443"
-
-    async def test_does_not_block_when_pool_connect_hangs(self) -> None:
-        """Гарантирует, что setup_node не виснет даже если Pool.connect не возвращается."""
-        import asyncio
-
-        bot = MagicMock()
-        bot.settings = MagicMock()
-        bot.settings.music.lavalink.host = "h"
-        bot.settings.music.lavalink.port = 1
-        bot.settings.music.lavalink.password = "p"
-        bot.settings.music.lavalink.secure = False
-        bot.settings.music.lavalink.identifier = "MAIN"
-        bot.settings.music.voice.inactive_timeout = 60
-
-        hanging = asyncio.Event()  # никогда не выставляется
-
-        async def _hang(**_kw: object) -> None:
-            await hanging.wait()
-
-        with (
-            patch.object(wavelink.Pool, "nodes", {}, create=True),
-            patch.object(wavelink.Pool, "connect", new=AsyncMock(side_effect=_hang)),
-        ):
-            # Если бы setup_node ждал connect — это бы зависло на await ниже.
-            await asyncio.wait_for(setup_node(bot), timeout=1.0)
-
-
-class TestCloseNodes:
-    async def test_calls_pool_close(self) -> None:
-        with patch.object(wavelink.Pool, "close", new=AsyncMock()) as mock_close:
-            await close_nodes()
-            assert mock_close.called
-
-    async def test_swallows_close_errors(self) -> None:
-        with patch.object(wavelink.Pool, "close", new=AsyncMock(side_effect=RuntimeError("boom"))):
-            await close_nodes()  # не должен поднимать исключение
+        assert first._session.closed
+        assert wavelink.Pool.get_node("TEST") is not first
+        socket.close.assert_awaited_once()

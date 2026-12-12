@@ -1,11 +1,10 @@
 """Тесты для handlers/message_handler.py."""
 
 import asyncio
+from datetime import UTC, date, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import discord
 import pytest
-from discord.ext import commands
 
 from handlers.message_handler import MessageHandler
 
@@ -112,6 +111,27 @@ class TestMessageHandlerMethods:
         # Проверяем, что обработка была прервана (cooldowns не изменился)
         assert len(handler.cooldowns) == 0
 
+    @pytest.mark.parametrize(
+        ("timestamp", "day"),
+        [
+            (datetime(2026, 12, 31, 20, 59, 59, tzinfo=UTC), date(2026, 12, 31)),
+            (datetime(2026, 12, 31, 21, 0, 0, tzinfo=UTC), date(2027, 1, 1)),
+        ],
+    )
+    async def test_message_uses_original_moscow_date(self, mock_bot, mock_message, timestamp, day):
+        handler = MessageHandler(mock_bot)
+        mock_message.author.bot = False
+        mock_message.created_at = timestamp
+        mock_message.content = "Привет"
+        mock_bot.get_prefix = AsyncMock(return_value="!")
+        with (
+            patch.object(handler.stats_manager, "add_message") as add,
+            patch("utils.message_utils.handle_message", new=AsyncMock()),
+        ):
+            await handler.on_message(mock_message)
+            await handler.cog_unload()
+        add.assert_awaited_once_with(mock_message.author.id, target_date=day)
+
     @pytest.mark.asyncio
     async def test_on_message_cooldown(self, mock_bot, mock_message):
         """Тест кулдауна при обработке сообщений."""
@@ -143,9 +163,10 @@ class TestMessageHandlerMethods:
         mock_bot.get_prefix = AsyncMock(return_value="!")
 
         # Патчим handle_message и time.monotonic
-        with patch("utils.message_utils.handle_message", AsyncMock()) as mock_handle_message, \
-             patch("handlers.message_handler.time.monotonic", return_value=100.0):
-
+        with (
+            patch("utils.message_utils.handle_message", AsyncMock()) as mock_handle_message,
+            patch("handlers.message_handler.time.monotonic", return_value=100.0),
+        ):
             await handler.on_message(mock_message)
 
             mock_handle_message.assert_called_once_with(mock_message)
@@ -164,11 +185,13 @@ class TestMessageHandlerMethods:
         mock_bot.get_prefix = AsyncMock(return_value="!")
 
         # Патчим handle_message, чтобы вызвать исключение
-        with patch("utils.message_utils.handle_message",
-                  AsyncMock(side_effect=Exception("Test error"))), \
-             patch("handlers.message_handler.logger") as mock_logger, \
-             patch("asyncio.get_event_loop") as mock_get_loop:
-
+        with (
+            patch(
+                "utils.message_utils.handle_message", AsyncMock(side_effect=Exception("Test error"))
+            ),
+            patch("handlers.message_handler.logger") as mock_logger,
+            patch("asyncio.get_event_loop") as mock_get_loop,
+        ):
             # Настраиваем мок для времени
             mock_loop = MagicMock()
             mock_loop.time.return_value = 100.0
@@ -179,6 +202,7 @@ class TestMessageHandlerMethods:
             mock_logger.error.assert_called_once()
             assert "Ошибка при обработке сообщения" in mock_logger.error.call_args[0][0]
 
+
 class TestSetup:
     """Тесты для функции setup."""
 
@@ -188,9 +212,10 @@ class TestSetup:
         from handlers.message_handler import setup
 
         # Патчим add_cog и logger
-        with patch.object(mock_bot, "add_cog", AsyncMock()) as mock_add_cog, \
-             patch("handlers.message_handler.logger") as mock_logger:
-
+        with (
+            patch.object(mock_bot, "add_cog", AsyncMock()) as mock_add_cog,
+            patch("handlers.message_handler.logger") as mock_logger,
+        ):
             await setup(mock_bot)
 
             mock_add_cog.assert_called_once()

@@ -2,6 +2,8 @@
 
 import discord
 
+from utils.activity.helpers import is_application
+
 
 def is_active_voice_state(
     *,
@@ -49,7 +51,7 @@ def count_humans(channel: discord.VoiceChannel | discord.StageChannel | None) ->
     """Считает живых (не-бот) участников в голосовом канале."""
     if channel is None:
         return 0
-    return sum(1 for m in channel.members if not m.bot)
+    return sum(1 for member in channel.members if not is_application(member))
 
 
 def member_is_active(
@@ -57,6 +59,7 @@ def member_is_active(
     *,
     count_while_muted: bool,
     min_humans: int,
+    human_count: int | None = None,
 ) -> bool:
     """Проверяет голосовую активность с учётом AFK-канала и числа людей в войсе."""
     voice = member.voice
@@ -71,7 +74,7 @@ def member_is_active(
         deaf=bool(voice.deaf),
         self_mute=bool(voice.self_mute),
         mute=bool(voice.mute),
-        human_count=count_humans(voice.channel),
+        human_count=count_humans(voice.channel) if human_count is None else human_count,
         count_while_muted=count_while_muted,
         min_humans=min_humans,
     )

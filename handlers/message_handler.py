@@ -7,6 +7,7 @@ import time
 import discord
 from discord.ext import commands
 
+from utils.time_utils import MOSCOW_TZ
 from utils.user_stats_data_manager import UserStatsDataManager
 
 logger = logging.getLogger("bot.handlers.message_handler")
@@ -67,8 +68,10 @@ class MessageHandler(commands.Cog):
         author_id = message.author.id
 
         # Ограничение частоты ответов не должно уменьшать число сообщений в Wrapped.
+        # После RESUME сообщение может прийти уже в следующие московские сутки.
+        posted_on = message.created_at.astimezone(MOSCOW_TZ).date()
         stats_task = asyncio.create_task(
-            self.stats_manager.add_message(author_id),
+            self.stats_manager.add_message(author_id, target_date=posted_on),
             name=f"message-stats-{author_id}",
         )
         self._stats_tasks.add(stats_task)

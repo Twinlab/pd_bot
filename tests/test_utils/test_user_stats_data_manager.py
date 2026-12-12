@@ -6,6 +6,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from utils.models import DailyUserStats
+from utils.time_utils import moscow_today
 from utils.user_stats_data_manager import UserStatsDataManager, UserTotals
 
 
@@ -41,60 +43,45 @@ class TestStaticHelpers:
 
 
 class TestIncrement:
-    """Тесты атомарного инкремента дневной строки."""
+    """Атомарная запись сообщений и голоса на настоящей SQLite."""
 
-    @pytest.mark.asyncio
-    async def test_add_message_updates_existing(self, manager):
-        with patch("utils.user_stats_data_manager.DailyUserStats.filter") as mock_filter:
-            mock_filter.return_value.update = AsyncMock(return_value=1)
-            with patch(
-                "utils.user_stats_data_manager.DailyUserStats.create", new_callable=AsyncMock
-            ) as mock_create:
-                await manager.add_message(123)
-                mock_create.assert_not_called()
+    async def test_add_message_updates_existing(self, manager, stats_db):
+        await manager.add_message(123)
+        await manager.add_message(123)
+        row = await DailyUserStats.get(discord_user_id=123)
+        assert (row.date, row.messages, row.voice_seconds) == (moscow_today().isoformat(), 2, 0)
 
-    @pytest.mark.asyncio
-    async def test_add_voice_creates_when_missing(self, manager):
-        with patch("utils.user_stats_data_manager.DailyUserStats.filter") as mock_filter:
-            mock_filter.return_value.update = AsyncMock(return_value=0)
-            with patch(
-                "utils.user_stats_data_manager.DailyUserStats.create", new_callable=AsyncMock
-            ) as mock_create:
-                await manager.add_voice_seconds(123, 300)
-                mock_create.assert_called_once()
-                _, kwargs = mock_create.call_args
-                assert kwargs["voice_seconds"] == 300
-                assert kwargs["messages"] == 0
+    async def test_message_can_arrive_after_its_moscow_day(self, manager, stats_db):
+        await manager.add_message(123, target_date=date(2026, 12, 31))
+        row = await DailyUserStats.get(discord_user_id=123, date="2026-12-31")
+        assert row.messages == 1
 
-    @pytest.mark.asyncio
-    async def test_add_voice_uses_explicit_date(self, manager):
-        """Голосовые секунды записываются в переданную календарную дату."""
-        with patch("utils.user_stats_data_manager.DailyUserStats.filter") as mock_filter:
-            mock_filter.return_value.update = AsyncMock(return_value=1)
+    async def test_add_voice_creates_when_missing(self, manager, stats_db):
+        await manager.add_voice_seconds(123, 300)
+        row = await DailyUserStats.get(discord_user_id=123)
+        assert (row.messages, row.voice_seconds) == (0, 300)
 
-            await manager.add_voice_seconds(
-                123,
-                300,
-                target_date=date(2026, 7, 23),
-            )
+    async def test_add_voice_preserves_messages_and_other_days(self, manager, stats_db):
+        day = date(2026, 7, 23)
+        await manager.add_message(123, target_date=day)
+        await manager.add_voice_seconds(123, 300, target_date=day)
+        await manager.add_voice_seconds(123, 60, target_date=day)
+        await manager.add_voice_seconds(123, 20, target_date=date(2026, 7, 24))
+        row = await DailyUserStats.get(discord_user_id=123, date="2026-07-23")
+        assert (row.messages, row.voice_seconds) == (1, 360)
+        assert await DailyUserStats.all().count() == 2
 
-        assert mock_filter.call_args.kwargs["date"] == "2026-07-23"
+    @pytest.mark.parametrize("seconds", [0, -60])
+    async def test_non_positive_delta(self, manager, stats_db, seconds):
+        await manager.add_voice_seconds(123, seconds)
+        assert await DailyUserStats.all().count() == 0
 
-    @pytest.mark.asyncio
-    async def test_zero_delta_noop(self, manager):
-        with patch("utils.user_stats_data_manager.DailyUserStats.filter") as mock_filter:
-            await manager.add_voice_seconds(123, 0)
-            mock_filter.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_database_error_is_not_silenced(self, manager):
-        """Счётчик сообщает об ошибке, чтобы голосовая сессия могла быть повторена."""
-        with patch(
-            "utils.user_stats_data_manager.DailyUserStats.filter",
-            side_effect=RuntimeError("db unavailable"),
+    async def test_database_error_is_not_silenced(self, manager, stats_db):
+        with (
+            patch.object(stats_db, "execute_query", side_effect=RuntimeError("db unavailable")),
+            pytest.raises(RuntimeError, match="db unavailable"),
         ):
-            with pytest.raises(RuntimeError, match="db unavailable"):
-                await manager.add_voice_seconds(123, 300)
+            await manager.add_voice_seconds(123, 300)
 
 
 class TestPendingDailyDates:

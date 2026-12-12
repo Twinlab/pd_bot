@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal
 
+from tortoise.transactions import in_transaction
+
 from config import get_settings
 from utils.activity_data_manager import ActivityDataManager
 from utils.profile_accounts_data_manager import ProfileAccountsDataManager
@@ -247,11 +249,11 @@ class ProfileStatsBuilder:
         current_game: str | None = None,
     ) -> ProfileStats:
         """Собирает обзор и игровую статистику пользователя."""
-        games, user_totals, reaction_authors = await asyncio.gather(
-            self._get_games(user_id, period),
-            self._get_user_totals(period),
-            self._get_reaction_authors(period),
-        )
+        # Дневная запись может перейти в месячную между двумя чтениями профиля.
+        async with in_transaction():
+            games = await self._get_games(user_id, period)
+            user_totals = await self._get_user_totals(period)
+        reaction_authors = await self._get_reaction_authors(period)
 
         if eligible_user_ids is not None:
             user_totals = {

@@ -11,6 +11,37 @@ def moscow_today() -> date:
     return datetime.now(MOSCOW_TZ).date()
 
 
+def session_checkpoint(
+    start: datetime,
+    now: datetime,
+    *,
+    minimum: int,
+    maximum: int,
+    qualified: bool = False,
+) -> datetime | None:
+    """Возвращает границу, до которой можно списать целые секунды сессии.
+
+    До первого достижения порога оставляет начало на месте. После этого
+    учитывает и короткие отрезки. Дробная часть остаётся для следующей записи.
+
+    Args:
+        start: Начало ещё не учтённого интервала в UTC.
+        now: Момент сохранения в UTC.
+        minimum: Минимальная длительность всей сессии в секундах.
+        maximum: Исключающая верхняя граница отдельного интервала.
+        qualified: Порог уже пройден в этой сессии.
+
+    Returns:
+        Конец учтённого интервала, исходное начало при недоборе или None при аномалии.
+    """
+    elapsed = (now - start) // timedelta(seconds=1)
+    if elapsed < 0 or elapsed >= maximum:
+        return None
+    if not qualified and elapsed < minimum:
+        return start
+    return start + timedelta(seconds=elapsed)
+
+
 def split_interval_by_local_date(
     started_at: datetime,
     ended_at: datetime,

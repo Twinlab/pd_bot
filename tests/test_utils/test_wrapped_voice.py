@@ -60,6 +60,12 @@ class TestCountHumans:
     def test_none_channel(self):
         assert count_humans(None) == 0
 
+    def test_excludes_applications_with_discord_roles(self):
+        human = MagicMock(bot=False, roles=[])
+        app = MagicMock(bot=False, roles=[MagicMock()])
+        app.roles[0].name = "Application"
+        assert count_humans(MagicMock(members=[human, app])) == 1
+
     def test_excludes_bots(self):
         human = MagicMock()
         human.bot = False
@@ -104,6 +110,10 @@ class TestMemberIsActive:
     def test_alone_inactive(self):
         member = self._member(members=[MagicMock(bot=False)])
         assert member_is_active(member, count_while_muted=True, min_humans=2) is False
+
+    def test_uses_channel_count_from_snapshot(self):
+        member = self._member()
+        assert not member_is_active(member, count_while_muted=True, min_humans=2, human_count=1)
 
     def test_deaf_inactive(self):
         member = self._member(self_deaf=True)

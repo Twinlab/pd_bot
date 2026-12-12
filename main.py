@@ -57,10 +57,9 @@ class MyBot(commands.Bot):
         self.log_file_path = str(log_path)
 
     async def setup_hook(self) -> None:
-        """Синхронизирует команды один раз перед подключением к Gateway.
-
-        При синхронизации с одним сервером удаляет глобальные дубликаты команд.
-        """
+        """После входа загружает расширения и синхронизирует их команды до запуска Gateway."""
+        # До login() фоновые задачи когов не могут ждать READY, а у Lavalink нет ID бота.
+        await load_cogs(self)
         guild_id = self.settings.guild_id
         logger.info("Синхронизация slash-команд...")
         try:
@@ -214,7 +213,6 @@ async def main() -> None:
         await initialize_database()
         database_initialized = True
         await prune_expired_cache()
-        await load_cogs(bot)
         await bot.start(settings.bot_token)
     except asyncio.CancelledError:
         logger.info("Основная задача остановлена по сигналу завершения")

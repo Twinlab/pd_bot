@@ -51,7 +51,7 @@ class TimeoutConfig(BaseModel):
     """Конфигурация таймаутов и интервалов.
 
     Attributes:
-        activity_min_record: Минимальное время записи активности (сек)
+        activity_min_record: Минимальная длительность непрерывной игровой сессии (сек)
         activity_max_record: Максимальное время записи активности (сек)
         activity_monthly_min_time: Минимальное время для месячного отчета (сек)
         activity_periodic_save: Интервал периодического сохранения (сек)
@@ -406,7 +406,7 @@ class UserStatsConfig(BaseModel):
     Attributes:
         count_while_muted: Засчитывать ли время с выключенным микрофоном (слушает).
         min_humans_in_channel: Минимум живых участников в канале для зачёта.
-        voice_min_record: Минимальная длительность сегмента для записи (сек).
+        voice_min_record: Минимальная длительность непрерывной голосовой сессии (сек).
         voice_max_record: Верхний порог сегмента — защита от аномалий (сек).
         voice_periodic_save: Интервал периодического сохранения голоса (сек).
         top_limit: Сколько позиций показывать в топах wrapped.

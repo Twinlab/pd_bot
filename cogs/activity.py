@@ -2,7 +2,8 @@
 
 import asyncio
 import logging
-from datetime import UTC, date, datetime, time
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 
 import discord
@@ -11,6 +12,7 @@ from discord.ext import commands, tasks
 
 from config import get_settings
 from utils.activity.helpers import is_application
+from utils.activity.pending import flush_pending
 from utils.activity.reports import (
     MONTH_NAMES_RU,
     run_automatic_daily_report,
@@ -22,45 +24,46 @@ from utils.activity.views import ActivityView
 from utils.activity_data_manager import ActivityDataManager
 from utils.error_handler import command_error_handler, safe_send, safe_send_error
 from utils.scheduled_delivery import ScheduledDelivery
-from utils.time_utils import MOSCOW_TZ, moscow_today, split_interval_by_local_date
+from utils.time_utils import (
+    MOSCOW_TZ,
+    moscow_today,
+    session_checkpoint,
+    split_interval_by_local_date,
+)
 
 logger: logging.Logger = logging.getLogger("bot.cogs.activity")
 
 
+@dataclass(slots=True)
+class _GameSession:
+    """Игра, начало ещё не учтённого интервала и признак прохождения порога."""
+
+    game: str
+    cursor: datetime
+    qualified: bool = False
+
+
+def _playing_game(member: discord.Member) -> str | None:
+    return next(
+        (a.name for a in member.activities if a.type == discord.ActivityType.playing and a.name),
+        None,
+    )
+
+
 class ActivityTracker(commands.Cog):
-    """Ког для отслеживания игровой активности пользователей.
-
-    Генерирует отчеты и предоставляет статистику.
-    Отслеживает, какие игры запускают пользователи и как долго они играют,
-    сохраняет эту информацию в базу данных и предоставляет команды для
-    просмотра статистики. Также автоматически генерирует ежедневные и
-    ежемесячные отчеты об активности.
-
-    Attributes:
-        bot: Экземпляр бота Discord.
-        data_manager: Менеджер данных для работы с базой данных активности.
-        current_activities: Словарь текущих активных игровых сессий в памяти.
-        scan_scheduled: Флаг для предотвращения многократного запуска сканирования.
-    """
+    """Отслеживает активные игры и публикует отчёты за день и месяц."""
 
     def __init__(self, bot: commands.Bot) -> None:
-        """
-        Инициализация кога ActivityTracker.
-
-        Args:
-            bot: Экземпляр бота.
-        """
         self.bot: commands.Bot = bot
         self.data_manager: ActivityDataManager = ActivityDataManager()
         self.report_delivery = ScheduledDelivery(Path("data/activity_delivery.json"))
         logger.info("Инициализация ActivityDataManager завершена.")
 
-        # {user_id: (game_name, start_time_utc)}
-        self.current_activities: dict[int, tuple[str, datetime]] = {}
+        self.current_activities: dict[int, _GameSession] = {}
         self._pending_activity: dict[tuple[int, str, date], int] = {}
         self._activity_lock = asyncio.Lock()
-
-        self.scan_scheduled = False
+        self._disconnected_at: datetime | None = None
+        self._guild_unavailable = False
 
         try:
             # Настройки могут измениться между импортом модуля и загрузкой кога.
@@ -76,52 +79,105 @@ class ActivityTracker(commands.Cog):
         except Exception as e:
             logger.error(f"Не удалось запустить фоновые задачи ActivityTracker: {e}", exc_info=True)
 
-    @commands.Cog.listener()
-    async def on_ready(self) -> None:
-        """Выполняется при готовности бота, запускает начальное сканирование активности."""
-        if not self.scan_scheduled:
-            self.scan_scheduled = True
-            logger.info("Бот готов. Запуск начального сканирования активности...")
+    async def cog_load(self) -> None:
+        """При перезагрузке расширения восстанавливает сессии из готового кэша."""
+        if self.bot.is_ready():
             await self.scan_all_users_activity()
 
-    async def scan_all_users_activity(self) -> None:
-        """Сканирует активность всех пользователей на сервере при запуске бота."""
+    @property
+    def reports_ready(self) -> bool:
+        """Можно ли зафиксировать отчёт без пропуска неподтверждённых интервалов."""
+        guild = self.bot.guilds[0] if self.bot.guilds else None
+        if (
+            not self.bot.is_ready()
+            or guild is None
+            or guild.unavailable is True
+            or self._disconnected_at is not None
+            or self._guild_unavailable
+            or self._pending_activity
+        ):
+            return False
+        # Запись, начатая до полуночи, может завершиться уже завтра. У зачтённых
+        # сессий дробный остаток меньше секунды относится к следующему дню.
+        midnight = datetime.combine(moscow_today(), time.min, tzinfo=MOSCOW_TZ)
+        last_second = midnight - timedelta(seconds=1)
+        return not any(
+            session.cursor <= last_second if session.qualified else session.cursor < midnight
+            for session in self.current_activities.values()
+        )
+
+    @commands.Cog.listener()
+    async def on_disconnect(self) -> None:
+        """Фиксирует начало разрыва один раз за все попытки переподключения."""
+        now = datetime.now(UTC)
+        async with self._activity_lock:
+            if self._disconnected_at is None:
+                self._disconnected_at = now
+
+    @commands.Cog.listener()
+    async def on_ready(self) -> None:
+        """При новой сессии Gateway сверяет игры с актуальным снимком сервера."""
+        await self.scan_all_users_activity()
+
+    @commands.Cog.listener()
+    async def on_resumed(self) -> None:
+        """После повтора событий продолжает только непрерывно подтверждённые игры."""
+        await self.scan_all_users_activity(resumed=True)
+
+    @commands.Cog.listener()
+    async def on_guild_unavailable(self, guild: discord.Guild) -> None:
+        """Закрывает известные интервалы до потери доступа к серверу."""
+        now = datetime.now(UTC)
+        async with self._activity_lock:
+            self._guild_unavailable = True
+            for uid in list(self.current_activities):
+                self._checkpoint(uid, self._disconnected_at or now, close=True)
+            await self._flush_pending_activity()
+
+    @commands.Cog.listener()
+    async def on_guild_available(self, guild: discord.Guild) -> None:
+        """Восстанавливает учёт после временной недоступности сервера без нового READY."""
+        await self.scan_all_users_activity(guild_returned=True)
+
+    async def scan_all_users_activity(
+        self, *, resumed: bool = False, guild_returned: bool = False
+    ) -> None:
+        """Сверяет игровые сессии с кэшем Discord после подключения."""
+        await self.bot.wait_until_ready()
+        now = datetime.now(UTC)
         try:
-            await self.bot.wait_until_ready()
-            logger.info("Начинаем сканирование активности всех пользователей после запуска.")
+            # Статусы могут измениться, пока предыдущая запись ждёт SQLite.
             guild = self.bot.guilds[0] if self.bot.guilds else None
-            if guild is None:
-                logger.warning("scan_all_users_activity: бот не подключен ни к одному серверу.")
+            available = guild is not None and guild.unavailable is not True
+            games = {
+                member.id: game
+                for member in (guild.members if available and guild else [])
+                if not member.bot and not is_application(member) and (game := _playing_game(member))
+            }
+        except Exception:
+            logger.exception("Ошибка при сканировании активности пользователей")
+            return
+
+        async with self._activity_lock:
+            cutoff = self._disconnected_at
+            # GUILD_CREATE бывает и при первом входе. Проверка и применение снимка
+            # под одной блокировкой не позволяют затереть новую отсечку disconnect.
+            if guild_returned and (not self._guild_unavailable or cutoff is not None):
                 return
-
-            now_utc = datetime.now(UTC)
-            found_activities = 0
-            async with self._activity_lock:
-                for member in guild.members:
-                    if member.bot or is_application(member):
-                        continue
-
-                    playing_activity = None
-                    for activity in member.activities:
-                        if activity.type == discord.ActivityType.playing:
-                            playing_activity = activity
-                            break
-
-                    if playing_activity and playing_activity.name:
-                        assert playing_activity.name is not None
-                        self.current_activities[member.id] = (playing_activity.name, now_utc)
-                        found_activities += 1
-                        logger.debug(
-                            f"Обнаружена активная игра у {member.name} ({member.id}): "
-                            f"{playing_activity.name}"
-                        )
-
-            logger.info(
-                f"Сканирование завершено. Обнаружено {found_activities} активных игровых сессий."
-            )
-
-        except Exception as e:
-            logger.error(f"Ошибка при сканировании активности пользователей: {e}", exc_info=True)
+            self._disconnected_at = None
+            self._guild_unavailable = not available
+            for uid, session in list(self.current_activities.items()):
+                if (resumed or cutoff is None) and games.get(uid) == session.game:
+                    continue
+                if cutoff is not None:
+                    self._checkpoint(uid, cutoff, close=True)
+                else:
+                    # Без события выхода или отсечки время завершения игры неизвестно.
+                    del self.current_activities[uid]
+            for uid, game in games.items():
+                self.current_activities.setdefault(uid, _GameSession(game, now))
+            await self._flush_pending_activity()
+        logger.info("Сканирование завершено. Обнаружено %s активных игровых сессий.", len(games))
 
     async def cog_unload(self) -> None:
         """
@@ -137,7 +193,13 @@ class ActivityTracker(commands.Cog):
         try:
             logger.info("Попытка финального сохранения активности перед выгрузкой...")
             await self.update_current_activities(final_save=True)
-            logger.info("Финальное сохранение активности завершено.")
+            if self._pending_activity:
+                logger.warning(
+                    "При выгрузке остались несохранённые игровые интервалы: %s",
+                    len(self._pending_activity),
+                )
+            else:
+                logger.info("Финальное сохранение активности завершено.")
         except RuntimeError as e:
             logger.warning(
                 "Не удалось выполнить финальное сохранение активности "
@@ -151,46 +213,44 @@ class ActivityTracker(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member) -> None:
-        """Очищает активную сессию пользователя, покинувшего сервер.
-
-        При выходе участника из сервера Discord не генерирует on_presence_update,
-        поэтому активная сессия может остаться в памяти и накапливать фиктивное время.
-        """
+        """Закрывает игру при выходе с сервера даже без события смены статуса."""
         if member.bot:
             return
 
+        now = datetime.now(UTC)
         async with self._activity_lock:
-            await self._close_member_session(member)
+            self._checkpoint(member.id, self._disconnected_at or now, close=True)
+            await self._flush_pending_activity()
 
-    async def _close_member_session(self, member: discord.Member) -> None:
-        """Закрывает игровую сессию вышедшего участника под общим lock."""
-        user_id = member.id
-
-        if user_id not in self.current_activities:
+    def _checkpoint(self, uid: int, now: datetime, *, close: bool) -> None:
+        """Под блокировкой переводит целые секунды в очередь без повторного начисления."""
+        session = self.current_activities.get(uid)
+        if session is None:
             return
 
-        game_name, start_time = self.current_activities.pop(user_id)
-        now_utc = datetime.now(UTC)
-        elapsed_seconds = int((now_utc - start_time).total_seconds())
-
-        settings = get_settings()
-        min_threshold = settings.timeouts.activity_min_record
-        max_threshold = settings.timeouts.activity_max_record
-
-        if min_threshold <= elapsed_seconds < max_threshold:
-            logger.info(
-                f"Пользователь {member.name} ({user_id}) покинул сервер. "
-                f"Сохраняем сессию {game_name} ({elapsed_seconds} сек) в БД."
+        limits = get_settings().timeouts
+        end = session_checkpoint(
+            session.cursor,
+            now,
+            minimum=limits.activity_min_record,
+            maximum=limits.activity_max_record,
+            qualified=session.qualified,
+        )
+        if end is None:
+            logger.warning(
+                "Аномальный игровой интервал %s (%s): %s", uid, session.game, now - session.cursor
             )
-            self._queue_activity_interval(user_id, game_name, start_time, now_utc)
-        else:
-            logger.info(
-                f"Пользователь {member.name} ({user_id}) покинул сервер. "
-                f"Сессия {game_name} ({elapsed_seconds} сек) не записана "
-                f"(вне допустимого диапазона)."
-            )
+            if now < session.cursor and not close:
+                self.current_activities[uid] = _GameSession(session.game, now)
+                return
+            close = True
+        elif end > session.cursor:
+            self._queue_activity_interval(uid, session.game, session.cursor, end)
+            session.cursor = end
+            session.qualified = True
 
-        await self._flush_pending_activity()
+        if close:
+            self.current_activities.pop(uid, None)
 
     def _queue_activity_interval(
         self,
@@ -205,179 +265,62 @@ class ActivityTracker(commands.Cog):
             self._pending_activity[key] = self._pending_activity.get(key, 0) + seconds
 
     async def _flush_pending_activity(self) -> None:
-        """Записывает накопленные интервалы; неудачные записи остаются для повтора."""
-        for key, seconds in list(self._pending_activity.items()):
-            user_id, game_name, target_date = key
-            try:
-                await self.data_manager.update_activity(
-                    user_id,
-                    game_name,
-                    seconds,
-                    target_date=target_date,
-                )
-            except Exception:
-                logger.exception(
-                    "Не удалось сохранить активность %s (%s) за %s; интервал оставлен для повтора",
-                    user_id,
-                    game_name,
-                    target_date,
-                )
-                return
-            del self._pending_activity[key]
+        async def save(key: tuple[int, str, date], seconds: int) -> None:
+            uid, game, day = key
+            await self.data_manager.update_activity(uid, game, seconds, target_date=day)
+
+        try:
+            await flush_pending(self._pending_activity, save)
+        except Exception:
+            logger.exception(
+                "Не удалось сохранить игровое время, осталось интервалов для повтора: %s",
+                len(self._pending_activity),
+            )
 
     async def update_current_activities(self, final_save: bool = False) -> None:
-        """Обновляет статистику для текущих активных сессий, записывая данные в БД.
-
-        Вызывается периодически задачей periodic_save и при завершении сессии в on_presence_update.
-
-        Args:
-            final_save: Если True, выполняется финальное сохранение перед выгрузкой кога.
-                        В этом режиме время старта в current_activities не обновляется.
-        """
+        """Сохраняет подтверждённые интервалы, закрывая все игры при выгрузке."""
+        now = datetime.now(UTC)
         async with self._activity_lock:
-            await self._update_current_activities(final_save=final_save)
+            guild = self.bot.guilds[0] if self.bot.guilds else None
+            for uid in list(self.current_activities):
+                # Во время переподключения кэш Discord может быть пустым.
+                stale = (
+                    self._disconnected_at is None
+                    and guild is not None
+                    and guild.get_member(uid) is None
+                )
+                self._checkpoint(uid, self._disconnected_at or now, close=final_save or stale)
             await self._flush_pending_activity()
-
-    async def _update_current_activities(self, *, final_save: bool) -> None:
-        """Сохраняет активные сессии; вызывается только под ``_activity_lock``."""
-        now_utc = datetime.now(UTC)
-        if not self.current_activities:
-            logger.debug("update_current_activities: Нет активных сессий для обновления.")
-            return
-
-        logger.debug(
-            f"update_current_activities: Обновление "
-            f"{len(self.current_activities)} активных сессий..."
-        )
-        guild = self.bot.guilds[0] if self.bot.guilds else None
-        settings = get_settings()
-        min_record_threshold = settings.timeouts.activity_min_record
-        max_record_threshold = settings.timeouts.activity_max_record
-
-        for user_id, (game_name, start_time) in list(self.current_activities.items()):
-            elapsed_seconds = int((now_utc - start_time).total_seconds())
-            is_stale = guild is not None and guild.get_member(user_id) is None
-
-            if elapsed_seconds >= min_record_threshold and elapsed_seconds < max_record_threshold:
-                self._queue_activity_interval(user_id, game_name, start_time, now_utc)
-
-                if is_stale:
-                    self.current_activities.pop(user_id, None)
-                    logger.warning(
-                        "Закрыта зависшая игровая сессия %s (%s): пользователь не найден",
-                        user_id,
-                        game_name,
-                    )
-                elif not final_save:
-                    self.current_activities[user_id] = (game_name, now_utc)
-            elif elapsed_seconds < 0:
-                logger.warning(
-                    f"Обнаружено отрицательное время ({elapsed_seconds}s) для {user_id} "
-                    f"в {game_name}. "
-                    "Сбрасываем время начала сессии в памяти."
-                )
-                self.current_activities[user_id] = (game_name, now_utc)
-            elif elapsed_seconds >= max_record_threshold:
-                logger.warning(
-                    f"Обнаружено слишком большое время ({elapsed_seconds}s > "
-                    f"{max_record_threshold}s) "
-                    f"для {user_id} в {game_name}. Сессия будет проигнорирована и сброшена."
-                )
-                if (
-                    user_id in self.current_activities
-                    and self.current_activities[user_id][0] == game_name
-                ):
-                    del self.current_activities[user_id]
-            elif is_stale:
-                self.current_activities.pop(user_id, None)
-                logger.warning(
-                    "Удалена короткая зависшая игровая сессия %s (%s)", user_id, game_name
-                )
 
     @commands.Cog.listener()
     async def on_presence_update(self, before: discord.Member, after: discord.Member) -> None:
-        """Отслеживает изменения статуса и игровой активности пользователей.
-
-        Записывает завершенные сессии и начало новых.
-        """
-        if after.bot or is_application(after):
+        """Завершает прежнюю игру и отслеживает первую игру в новом статусе."""
+        if after.bot:
             return
-
-        async with self._activity_lock:
-            await self._process_presence_update(before, after)
-
-    async def _process_presence_update(self, before: discord.Member, after: discord.Member) -> None:
-        """Изменяет игровую сессию участника под общим lock."""
         try:
-            now_utc = datetime.now(UTC)
-            user_id = after.id
+            now = datetime.now(UTC)
+            uid = after.id
+            game = None if is_application(after) else _playing_game(after)
+            async with self._activity_lock:
+                if self._guild_unavailable:
+                    return
+                current = self.current_activities.get(uid)
+                if self._disconnected_at is not None:
+                    # При RESUME Discord повторяет события без времени изменения.
+                    # before — снимок, after уже может содержать следующий статус.
+                    if current and (current.game != game or _playing_game(before) != game):
+                        self._checkpoint(uid, self._disconnected_at, close=True)
+                        await self._flush_pending_activity()
+                    return
+                if current is not None and current.game == game:
+                    return
+                self._checkpoint(uid, now, close=True)
+                if game is not None:
+                    self.current_activities[uid] = _GameSession(game, now)
+                await self._flush_pending_activity()
+        except Exception:
+            logger.exception("Ошибка при обработке изменения присутствия %s", after.id)
 
-            before_game = None
-            for act in before.activities:
-                if act.type == discord.ActivityType.playing:
-                    before_game = act.name
-                    break
-
-            after_game = None
-            for act in after.activities:
-                if act.type == discord.ActivityType.playing:
-                    after_game = act.name
-                    break
-
-            if before_game == after_game:
-                return
-
-            logger.debug(
-                f"Изменение активности {after.name} ({user_id}): '{before_game}' -> '{after_game}'"
-            )
-
-            if before_game is not None:
-                if (
-                    user_id in self.current_activities
-                    and self.current_activities[user_id][0] == before_game
-                ):
-                    _, start_time = self.current_activities.pop(user_id)
-                    elapsed_seconds = int((now_utc - start_time).total_seconds())
-
-                    settings = get_settings()
-                    min_record_threshold = settings.timeouts.activity_min_record
-                    if elapsed_seconds >= min_record_threshold:
-                        logger.debug(
-                            f"Завершилась сессия {user_id} - {before_game} "
-                            f"({elapsed_seconds} сек). Запись в БД..."
-                        )
-                        self._queue_activity_interval(
-                            user_id,
-                            before_game,
-                            start_time,
-                            now_utc,
-                        )
-                    else:
-                        logger.debug(
-                            f"Сессия {user_id} - {before_game} была слишком короткой "
-                            f"({elapsed_seconds} сек), пропуск записи."
-                        )
-
-                    logger.debug(f"Сессия {user_id} - {before_game} удалена из памяти.")
-
-            if after_game is not None:
-                # Повторное событие после начального сканирования не должно обнулять сессию.
-                if (
-                    user_id not in self.current_activities
-                    or self.current_activities[user_id][0] != after_game
-                ):
-                    self.current_activities[user_id] = (after_game, now_utc)
-                    logger.debug(f"Началась новая сессия: {user_id} - {after_game}")
-
-            await self._flush_pending_activity()
-
-        except Exception as e:
-            logger.error(
-                f"Ошибка при обработке изменения присутствия для {after.name} ({after.id}): {e}",
-                exc_info=True,
-            )
-
-    # Интервал из настроек применяется в cog_load.
     @tasks.loop(seconds=60)
     async def periodic_save(self) -> None:
         """
@@ -398,20 +341,8 @@ class ActivityTracker(commands.Cog):
 
     @periodic_save.before_loop
     async def before_periodic_save(self) -> None:
-        """Ожидает готовности бота перед первым запуском periodic_save."""
-        try:
-            logger.debug("before_periodic_save: Ожидание готовности бота...")
-            await self.bot.wait_until_ready()
-            logger.info("Задача periodic_save готова к запуску.")
-        except RuntimeError as e:
-            if "Client has not been properly initialised" in str(e):
-                logger.debug(
-                    "before_periodic_save: Бот еще не инициализирован, задача будет запущена позже."
-                )
-            else:
-                logger.error(f"Ошибка в before_periodic_save: {e}", exc_info=True)
-        except Exception as e:
-            logger.error(f"Ошибка в before_periodic_save: {e}", exc_info=True)
+        """Ждёт заполнения кэша до первого сохранения и проверки отчётов."""
+        await self.bot.wait_until_ready()
 
     @tasks.loop(time=time(hour=9, minute=0, tzinfo=UTC))  # 12:00 МСК
     async def monthly_report(self) -> None:
@@ -428,21 +359,8 @@ class ActivityTracker(commands.Cog):
 
     @monthly_report.before_loop
     async def before_monthly_report(self) -> None:
-        """Ожидает готовности бота перед первым запуском ежемесячной задачи."""
-        try:
-            logger.debug("before_monthly_report: Ожидание готовности бота...")
-            await self.bot.wait_until_ready()
-            logger.info("Задача monthly_report готова к запуску.")
-        except RuntimeError as e:
-            if "Client has not been properly initialised" in str(e):
-                logger.debug(
-                    "before_monthly_report: Бот еще не инициализирован, "
-                    "задача будет запущена позже."
-                )
-            else:
-                logger.error(f"Ошибка в before_monthly_report: {e}", exc_info=True)
-        except Exception as e:
-            logger.error(f"Ошибка в before_monthly_report: {e}", exc_info=True)
+        """Ждёт готовности клиента перед месячным отчётом."""
+        await self.bot.wait_until_ready()
 
     @tasks.loop(time=time(hour=21, minute=0, tzinfo=UTC))  # 00:00 МСК
     async def daily_report(self) -> None:
@@ -468,20 +386,8 @@ class ActivityTracker(commands.Cog):
 
     @daily_report.before_loop
     async def before_daily_report(self) -> None:
-        """Ожидает готовности бота перед первым запуском ежедневной задачи."""
-        try:
-            logger.debug("before_daily_report: Ожидание готовности бота...")
-            await self.bot.wait_until_ready()
-            logger.info("Задача daily_report готова к запуску.")
-        except RuntimeError as e:
-            if "Client has not been properly initialised" in str(e):
-                logger.debug(
-                    "before_daily_report: Бот еще не инициализирован, задача будет запущена позже."
-                )
-            else:
-                logger.error(f"Ошибка в before_daily_report: {e}", exc_info=True)
-        except Exception as e:
-            logger.error(f"Ошибка в before_daily_report: {e}", exc_info=True)
+        """Ждёт готовности клиента перед ежедневным отчётом."""
+        await self.bot.wait_until_ready()
 
     @commands.hybrid_command(  # type: ignore[arg-type]
         name="activity", description="Показать текущую статистику игровой активности за сегодня."

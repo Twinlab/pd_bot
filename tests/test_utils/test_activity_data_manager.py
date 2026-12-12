@@ -7,6 +7,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from utils.activity_data_manager import ActivityDataManager
+from utils.models import DailyActivity
+from utils.time_utils import moscow_today
 
 
 @pytest.fixture
@@ -25,118 +27,43 @@ class TestActivityDataManagerInit:
 
 
 class TestUpdateActivity:
-    """Тесты метода update_activity."""
+    """Атомарная запись игрового времени на настоящей SQLite."""
 
-    @pytest.mark.asyncio
-    async def test_update_activity_success_create(self, manager):
-        """Тест успешного создания новой записи активности."""
-        # Мокаем filter().update() чтобы он вернул 0 (запись не найдена)
-        with patch("utils.activity_data_manager.DailyActivity.filter") as mock_filter:
-            mock_filter.return_value.update = AsyncMock(return_value=0)
+    async def test_create_and_increment(self, manager, stats_db):
+        game = "Tom Clancy's Rainbow Six Siege"
+        await manager.update_activity(123, game, 3600)
+        await manager.update_activity(123, game, 30)
+        row = await DailyActivity.get(discord_user_id=123, game_name=game)
+        assert row.date == moscow_today().isoformat()
+        assert row.seconds_played_today == 3630
 
-            with patch(
-                "utils.activity_data_manager.DailyActivity.create", new_callable=AsyncMock
-            ) as mock_create:
-                await manager.update_activity(123, "Dota 2", 3600)
+    async def test_separate_by_player_game_and_day(self, manager, stats_db):
+        day = date(2026, 12, 31)
+        await manager.update_activity(123, "Dota 2", 60, target_date=day)
+        await manager.update_activity(123, "CS2", 30, target_date=day)
+        await manager.update_activity(456, "Dota 2", 15, target_date=day)
+        await manager.update_activity(123, "Dota 2", 20, target_date=date(2027, 1, 1))
+        assert await manager.get_daily_stats(day) == {
+            123: {"Dota 2": 60, "CS2": 30},
+            456: {"Dota 2": 15},
+        }
+        assert await manager.get_daily_stats(date(2027, 1, 1)) == {123: {"Dota 2": 20}}
 
-                mock_filter.assert_called_once()
-                mock_create.assert_called_once()
-                args, kwargs = mock_create.call_args
-                assert kwargs["discord_user_id"] == 123
-                assert kwargs["game_name"] == "Dota 2"
-                assert kwargs["seconds_played_today"] == 3600
+    @pytest.mark.parametrize("seconds", [0, -100])
+    async def test_non_positive_seconds(self, manager, seconds, stats_db):
+        await manager.update_activity(123, "Dota 2", seconds)
+        assert await DailyActivity.all().count() == 0
 
-    @pytest.mark.asyncio
-    async def test_update_activity_success_update(self, manager):
-        """Тест успешного обновления существующей записи активности."""
-        # Мокаем filter().update() чтобы он вернул 1 (запись обновлена)
-        with patch("utils.activity_data_manager.DailyActivity.filter") as mock_filter:
-            mock_filter.return_value.update = AsyncMock(return_value=1)
-
-            with patch(
-                "utils.activity_data_manager.DailyActivity.create", new_callable=AsyncMock
-            ) as mock_create:
-                await manager.update_activity(123, "Dota 2", 3600)
-
-                mock_filter.assert_called_once()
-                mock_create.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_update_activity_uses_explicit_date(self, manager):
-        """Переданная дата используется вместо даты запуска процесса."""
-        with patch("utils.activity_data_manager.DailyActivity.filter") as mock_filter:
-            mock_filter.return_value.update = AsyncMock(return_value=1)
-
-            await manager.update_activity(
-                123,
-                "Dota 2",
-                120,
-                target_date=date(2026, 7, 23),
-            )
-
-        assert mock_filter.call_args.kwargs["date"] == "2026-07-23"
-
-    @pytest.mark.asyncio
-    async def test_update_activity_zero_seconds(self, manager):
-        """Тест обновления активности с нулевым временем."""
-        with patch("utils.activity_data_manager.DailyActivity.filter") as mock_filter:
-            await manager.update_activity(123, "Dota 2", 0)
-            mock_filter.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_update_activity_negative_seconds(self, manager):
-        """Тест обновления активности с отрицательным временем."""
-        with patch("utils.activity_data_manager.DailyActivity.filter") as mock_filter:
-            await manager.update_activity(123, "Dota 2", -100)
-            mock_filter.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_update_activity_database_error(self, manager):
-        """Ошибка записи пробрасывается, чтобы вызывающий код не потерял интервал."""
-        with patch(
-            "utils.activity_data_manager.DailyActivity.filter",
-            side_effect=Exception("Database error"),
-        ):
-            with pytest.raises(Exception, match="Database error"):
-                await manager.update_activity(123, "Dota 2", 3600)
-
-    @pytest.mark.asyncio
-    async def test_update_activity_race_condition_recovers(self, manager):
-        """Тест восстановления после race condition между update→0 и create().
-
-        Имитируем ситуацию: первый update вернул 0 (записи нет), но между ним
-        и нашим create() параллельный вызов успел создать запись — наш create()
-        падает на IntegrityError. Менеджер должен повторить update, чтобы наша
-        дельта секунд не потерялась.
-        """
-        from tortoise.exceptions import IntegrityError
-
-        first_update = AsyncMock(return_value=0)  # сначала записи не было
-        retry_update = AsyncMock(return_value=1)  # после конфликта повторный update
-        # filter() вызывается дважды: первый раз — попытка update,
-        # второй раз — повторный update после IntegrityError.
-        filter_mock = MagicMock()
-        filter_mock.side_effect = [
-            MagicMock(update=first_update),
-            MagicMock(update=retry_update),
-        ]
-
+    async def test_database_error_propagates(self, manager, stats_db):
         with (
-            patch("utils.activity_data_manager.DailyActivity.filter", filter_mock),
-            patch(
-                "utils.activity_data_manager.DailyActivity.create",
-                new_callable=AsyncMock,
-                side_effect=IntegrityError("UNIQUE constraint failed"),
-            ) as mock_create,
+            patch.object(stats_db, "execute_query", side_effect=RuntimeError("db unavailable")),
+            pytest.raises(RuntimeError, match="db unavailable"),
         ):
             await manager.update_activity(123, "Dota 2", 3600)
 
-            # Первый update попытался прибавить дельту, но строки не было.
-            first_update.assert_awaited_once()
-            # Create упал из-за race condition.
-            mock_create.assert_awaited_once()
-            # После IntegrityError повторный update сработал и прибавил секунды.
-            retry_update.assert_awaited_once()
+    async def test_concurrent_increments(self, manager, stats_db):
+        await asyncio.gather(*(manager.update_activity(123, "Dota 2", 60) for _ in range(10)))
+        assert (await DailyActivity.get(discord_user_id=123)).seconds_played_today == 600
 
 
 class TestGetDailyStats:
@@ -202,16 +129,26 @@ async def test_daily_strict_read_propagates_database_error(manager):
 async def test_monthly_strict_read_propagates_database_error(manager, include_pending):
     with (
         patch("utils.activity_data_manager.MonthlyActivity.filter", side_effect=RuntimeError("db")),
-        patch("utils.wrapped_data_manager.WrappedDataManager.get_month", new=AsyncMock(side_effect=RuntimeError("db"))),
+        patch(
+            "utils.wrapped_data_manager.WrappedDataManager.get_month",
+            new=AsyncMock(side_effect=RuntimeError("db")),
+        ),
     ):
         with pytest.raises(RuntimeError, match="db"):
-            await manager.get_aggregated_monthly_stats(2026, 10, strict=True, include_pending=include_pending)
+            await manager.get_aggregated_monthly_stats(
+                2026, 10, strict=True, include_pending=include_pending
+            )
 
 
 async def test_monthly_includes_pending_from_consistent_snapshot(manager):
     snapshot = MagicMock(games={123: {"Dota 2": 7200}})
-    with patch("utils.wrapped_data_manager.WrappedDataManager.get_month", new=AsyncMock(return_value=snapshot)) as read:
-        result = await manager.get_aggregated_monthly_stats(2026, 10, strict=True, include_pending=True)
+    with patch(
+        "utils.wrapped_data_manager.WrappedDataManager.get_month",
+        new=AsyncMock(return_value=snapshot),
+    ) as read:
+        result = await manager.get_aggregated_monthly_stats(
+            2026, 10, strict=True, include_pending=True
+        )
     assert result == {123: {"Dota 2": 7200}}
     read.assert_awaited_once_with(2026, 10)
 

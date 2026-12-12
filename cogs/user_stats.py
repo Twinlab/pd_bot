@@ -5,7 +5,8 @@
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from io import BytesIO
 
@@ -16,10 +17,16 @@ from discord.ext import commands, tasks
 
 from config import get_settings
 from utils.activity.helpers import is_application
+from utils.activity.pending import flush_pending
 from utils.channel_permissions import public_message_channel_ids
 from utils.error_handler import command_error_handler, safe_send
 from utils.role_reaction_data_manager import RoleReactionDataManager
-from utils.time_utils import MOSCOW_TZ, moscow_today, split_interval_by_local_date
+from utils.time_utils import (
+    MOSCOW_TZ,
+    moscow_today,
+    session_checkpoint,
+    split_interval_by_local_date,
+)
 from utils.top_reactions_data_manager import TopReactionsDataManager
 from utils.user_stats_data_manager import UserStatsDataManager
 from utils.wrapped.builder import (
@@ -38,7 +45,7 @@ from utils.wrapped.delivery import (
     WrappedPeriod,
 )
 from utils.wrapped.render import render_personal_card, render_server_card
-from utils.wrapped.voice import member_is_active
+from utils.wrapped.voice import count_humans, member_is_active
 from utils.wrapped_data_manager import MonthlySnapshot, WrappedDataManager
 
 logger = logging.getLogger("bot.cogs.user_stats")
@@ -49,6 +56,15 @@ _PERSONAL_WRAPPED_GREETING = (
 )
 
 
+@dataclass(slots=True)
+class _VoiceSession:
+    """Начало неучтённого интервала, канал и признак прохождения порога сессии."""
+
+    cursor: datetime
+    channel_id: int
+    qualified: bool = False
+
+
 class UserStatsTracker(commands.Cog):
     """Трекинг голосовой активности и wrapped-сводки.
 
@@ -56,17 +72,18 @@ class UserStatsTracker(commands.Cog):
         bot: Экземпляр бота.
         stats_manager: Менеджер статистики сообщений/голоса.
         reactions_manager: Менеджер лидерборда реакций (для wrapped).
-        voice_sessions: Активные голосовые сессии {user_id: момент старта (UTC)}.
+        voice_sessions: Активные голосовые сессии по ID участника.
     """
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot: commands.Bot = bot
         self.stats_manager = UserStatsDataManager()
         self.reactions_manager = TopReactionsDataManager()
-        self.voice_sessions: dict[int, datetime] = {}
+        self.voice_sessions: dict[int, _VoiceSession] = {}
         self._pending_voice: dict[tuple[int, date], int] = {}
         self._voice_lock = asyncio.Lock()
-        self._scan_scheduled = False
+        self._disconnected_at: datetime | None = None
+        self._guild_unavailable = False
         self.wrapped_delivery = WrappedDelivery()
 
         try:
@@ -80,8 +97,10 @@ class UserStatsTracker(commands.Cog):
 
     async def cog_load(self) -> None:
         """Запускает доставку при загрузке кога в уже подключённого бота."""
-        if self.bot.is_ready() and not self.wrapped_scheduler.is_running():
-            self.wrapped_scheduler.start()
+        if self.bot.is_ready():
+            if not self.wrapped_scheduler.is_running():
+                self.wrapped_scheduler.start()
+            await self._scan_voice_channels()
 
     async def cog_unload(self) -> None:
         """Останавливает задачи и сохраняет накопленный голос."""
@@ -102,33 +121,107 @@ class UserStatsTracker(commands.Cog):
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
-        """Сканирует голосовые каналы при старте, чтобы продолжить учёт активных сессий."""
+        """Сверяет активные сессии с полным снимком сервера при каждом READY."""
         if not self.wrapped_scheduler.is_running():
             self.wrapped_scheduler.start()
-        if self._scan_scheduled:
-            return
-        self._scan_scheduled = True
         await self._scan_voice_channels()
 
-    async def _scan_voice_channels(self) -> None:
-        await self.bot.wait_until_ready()
-        guild = self.bot.guilds[0] if self.bot.guilds else None
-        if guild is None:
-            return
+    @commands.Cog.listener()
+    async def on_disconnect(self) -> None:
+        """Фиксирует начало разрыва, даже если переподключение займёт несколько попыток."""
         now = datetime.now(UTC)
-        cfg = get_settings().user_stats
         async with self._voice_lock:
-            for vc in guild.voice_channels:
-                for member in vc.members:
-                    if member.bot or is_application(member):
-                        continue
-                    if member_is_active(
-                        member,
-                        count_while_muted=cfg.count_while_muted,
-                        min_humans=cfg.min_humans_in_channel,
-                    ):
-                        self.voice_sessions.setdefault(member.id, now)
-        logger.info(f"Скан голоса при старте: {len(self.voice_sessions)} активных сессий.")
+            if self._disconnected_at is None:
+                self._disconnected_at = now
+
+    @commands.Cog.listener()
+    async def on_resumed(self) -> None:
+        """Сверяет кэш после воспроизведения событий пропущенной части сессии Discord."""
+        await self._scan_voice_channels(resumed=True)
+
+    @commands.Cog.listener()
+    async def on_guild_unavailable(self, guild: discord.Guild) -> None:
+        """Останавливает учёт, пока состояние голосовых каналов недоступно."""
+        now = datetime.now(UTC)
+        async with self._voice_lock:
+            self._guild_unavailable = True
+            for uid in tuple(self.voice_sessions):
+                self._checkpoint(uid, self._disconnected_at or now, keep=False)
+            await self._flush_pending_voice()
+
+    @commands.Cog.listener()
+    async def on_guild_available(self, guild: discord.Guild) -> None:
+        """Восстанавливает учёт после временной недоступности сервера."""
+        await self._scan_voice_channels(guild_returned=True)
+
+    @commands.Cog.listener()
+    async def on_member_remove(self, member: discord.Member) -> None:
+        """Проверяет оставшихся в канале, если участник вышел с сервера до обновления войса."""
+        if member.bot:
+            return
+
+        # Даже участник с выключенным звуком учитывается в числе людей в канале.
+        now = datetime.now(UTC)
+        active = self._voice_snapshot()
+        async with self._voice_lock:
+            for uid in tuple(self.voice_sessions):
+                if uid == member.id or (active is not None and uid not in active):
+                    self._checkpoint(uid, self._disconnected_at or now, keep=False)
+            await self._flush_pending_voice()
+
+    @staticmethod
+    def _active_channels(members: Iterable[discord.Member]) -> dict[int, int]:
+        cfg = get_settings().user_stats
+        counts: dict[int, int] = {}
+        active: dict[int, int] = {}
+        for member in members:
+            voice = member.voice
+            if voice is None or voice.channel is None or is_application(member):
+                continue
+            channel_id = voice.channel.id
+            if channel_id not in counts:
+                counts[channel_id] = count_humans(voice.channel)
+            if member_is_active(
+                member,
+                count_while_muted=cfg.count_while_muted,
+                min_humans=cfg.min_humans_in_channel,
+                human_count=counts[channel_id],
+            ):
+                active[member.id] = channel_id
+        return active
+
+    def _voice_snapshot(self) -> dict[int, int] | None:
+        guild = self.bot.guilds[0] if self.bot.guilds else None
+        if guild is None or guild.unavailable:
+            return None
+        return self._active_channels(guild.members)
+
+    async def _scan_voice_channels(
+        self, *, resumed: bool = False, guild_returned: bool = False
+    ) -> None:
+        # Дату и состав фиксируем вместе, до ожидания незавершённых записей.
+        now = datetime.now(UTC)
+        snapshot = self._voice_snapshot()
+        async with self._voice_lock:
+            cutoff = self._disconnected_at
+            # При подключении guild_available приходит раньше ready. Проверяем флаг
+            # под блокировкой, чтобы не обогнать предыдущее guild_unavailable.
+            if guild_returned and (not self._guild_unavailable or cutoff is not None):
+                return
+            active = snapshot or {}
+            self._disconnected_at = None
+            self._guild_unavailable = snapshot is None
+            for uid, session in list(self.voice_sessions.items()):
+                if active.get(uid) == session.channel_id and (resumed or cutoff is None):
+                    continue
+                if cutoff is not None:
+                    self._checkpoint(uid, cutoff, keep=False)
+                else:
+                    # Нет события выхода или отсечки, поэтому продолжительность неизвестна.
+                    del self.voice_sessions[uid]
+            for uid, channel_id in active.items():
+                self.voice_sessions.setdefault(uid, _VoiceSession(now, channel_id))
+            await self._flush_pending_voice()
 
     @commands.Cog.listener()
     async def on_voice_state_update(
@@ -137,41 +230,76 @@ class UserStatsTracker(commands.Cog):
         before: discord.VoiceState,
         after: discord.VoiceState,
     ) -> None:
-        """Пересчитывает голосовую активность затронутых пользователей.
-
-        Помимо самого ``member`` переоцениваем всех в каналах ``before`` и ``after`` —
-        так ловим случай «остался один, когда сосед вышел» (его ивент тоже прилетает).
-        """
-        if member.bot or is_application(member):
+        """Пересчитывает голосовое время участника и соседей в обоих каналах."""
+        if member.bot:
             return
 
-        affected: dict[int, discord.Member] = {}
-        if not member.bot:
-            affected[member.id] = member
+        # Состояние кэша может измениться, пока предыдущая запись ждёт SQLite.
+        now = datetime.now(UTC)
+        affected = {member.id: member}
         for channel in (before.channel, after.channel):
-            if channel is None:
-                continue
-            for m in channel.members:
-                if not m.bot and not is_application(m):
-                    affected[m.id] = m
+            if channel is not None:
+                affected.update((m.id, m) for m in channel.members)
+        active = self._active_channels(affected.values())
+        if after.channel is None:
+            active.pop(member.id, None)
+        # При быстром повторе событий after может уже содержать следующее состояние.
+        # Копия before сохраняет факт даже кратковременного перерыва.
+        interrupted = before.channel != after.channel or (
+            before.channel is not None
+            and (
+                before.self_deaf
+                or before.deaf
+                or (
+                    (before.self_mute or before.mute)
+                    and not get_settings().user_stats.count_while_muted
+                )
+            )
+        )
 
         async with self._voice_lock:
-            now = datetime.now(UTC)
-            for m in affected.values():
-                await self._reevaluate(m, now)
+            if self._guild_unavailable:
+                return
+            cutoff = self._disconnected_at
+            for uid in affected:
+                session = self.voice_sessions.get(uid)
+                channel_id = active.get(uid)
+                if cutoff is not None:
+                    # До RESUMED события могут закрыть старую сессию, но не датируют начало новой.
+                    if session and (
+                        session.channel_id != channel_id or (uid == member.id and interrupted)
+                    ):
+                        self._checkpoint(uid, cutoff, keep=False)
+                elif channel_id is None:
+                    if session:
+                        self._checkpoint(uid, now, keep=False)
+                elif session is None:
+                    self.voice_sessions[uid] = _VoiceSession(now, channel_id)
+                else:
+                    session.channel_id = channel_id
+            await self._flush_pending_voice()
 
-    async def _reevaluate(self, member: discord.Member, now: datetime) -> None:
-        """Открывает/закрывает сессию пользователя в зависимости от его активности."""
+    def _checkpoint(self, user_id: int, now: datetime, *, keep: bool) -> None:
+        """Передаёт очереди ровно те целые секунды, которые ещё не учитывались."""
+        session = self.voice_sessions[user_id]
         cfg = get_settings().user_stats
-        active = member_is_active(
-            member,
-            count_while_muted=cfg.count_while_muted,
-            min_humans=cfg.min_humans_in_channel,
+        end = session_checkpoint(
+            session.cursor,
+            now,
+            minimum=cfg.voice_min_record,
+            maximum=cfg.voice_max_record,
+            qualified=session.qualified,
         )
-        if active and member.id not in self.voice_sessions:
-            self.voice_sessions[member.id] = now
-        elif not active and member.id in self.voice_sessions:
-            await self._close_session(member.id, now)
+        if end is None:
+            logger.warning("Сброшен аномальный голосовой интервал участника %s", user_id)
+            session.cursor = now
+            session.qualified = False
+        elif end > session.cursor:
+            self._queue_voice_interval(user_id, session.cursor, end)
+            session.cursor = end
+            session.qualified = True
+        if not keep:
+            del self.voice_sessions[user_id]
 
     def _queue_voice_interval(
         self,
@@ -186,77 +314,31 @@ class UserStatsTracker(commands.Cog):
 
     async def _flush_pending_voice(self) -> bool:
         """Повторяет только незаписанные интервалы под ``_voice_lock``."""
-        for key, seconds in list(self._pending_voice.items()):
-            user_id, target_date = key
-            try:
-                await self.stats_manager.add_voice_seconds(
-                    user_id, seconds, target_date=target_date
-                )
-            except Exception:
-                logger.exception(
-                    "Не удалось сохранить голос %s за %s; интервал оставлен для повтора",
-                    user_id,
-                    target_date,
-                )
-                return False
-            del self._pending_voice[key]
+
+        async def write(key: tuple[int, date], seconds: int) -> None:
+            uid, target_date = key
+            await self.stats_manager.add_voice_seconds(uid, seconds, target_date=target_date)
+
+        try:
+            await flush_pending(self._pending_voice, write)
+        except Exception:
+            logger.exception("Не удалось сохранить голос, интервал оставлен для повтора")
+            return False
         return True
 
-    async def _close_session(self, user_id: int, now: datetime) -> None:
-        """Закрывает сессию и пишет накопленные секунды в БД (если в допустимом диапазоне)."""
-        start = self.voice_sessions.pop(user_id, None)
-        if start is None:
-            return
-        cfg = get_settings().user_stats
-        elapsed = int((now - start).total_seconds())
-        if cfg.voice_min_record <= elapsed < cfg.voice_max_record:
-            self._queue_voice_interval(user_id, start, now)
-        elif elapsed >= cfg.voice_max_record:
-            logger.warning(f"Аномально длинная голосовая сессия {user_id} ({elapsed}s) — пропуск.")
-        await self._flush_pending_voice()
-
     async def _flush_active(self, *, restart: bool) -> bool:
-        """Сбрасывает накопленное время активных сессий в БД.
-
-        Args:
-            restart: Если True, сессия остаётся открытой с новым стартом (периодический
-                флаш). Если False, сессии закрываются (выгрузка кога).
-        """
-        async with self._voice_lock:
-            await self._flush_active_locked(restart=restart)
-            return await self._flush_pending_voice()
-
-    async def _flush_active_locked(self, *, restart: bool) -> None:
-        """Сохраняет голосовые сессии; вызывается только под ``_voice_lock``."""
-        if not self.voice_sessions:
-            return
+        """Учитывает активные сессии и закрывает их при выгрузке."""
         now = datetime.now(UTC)
-        cfg = get_settings().user_stats
-        guild = self.bot.guilds[0] if self.bot.guilds else None
-
-        for user_id, start in list(self.voice_sessions.items()):
-            elapsed = int((now - start).total_seconds())
-            if cfg.voice_min_record <= elapsed < cfg.voice_max_record:
-                self._queue_voice_interval(user_id, start, now)
-            elif elapsed >= cfg.voice_max_record:
-                logger.warning(f"Аномальная сессия {user_id} ({elapsed}s) при флаше — сброс.")
-                self.voice_sessions.pop(user_id, None)
-                continue
-
-            if not restart:
-                self.voice_sessions.pop(user_id, None)
-                continue
-
-            member = guild.get_member(user_id) if guild else None
-            still_active = member is not None and member_is_active(
-                member,
-                count_while_muted=cfg.count_while_muted,
-                min_humans=cfg.min_humans_in_channel,
-            )
-            if still_active:
-                self.voice_sessions[user_id] = now
-            else:
-                self.voice_sessions.pop(user_id, None)
+        # Дату и состояние канала фиксируем до ожидания незавершённых записей.
+        active = None
+        if restart and self.voice_sessions:
+            active = self._voice_snapshot() or {}
+        async with self._voice_lock:
+            for uid in tuple(self.voice_sessions):
+                cutoff = self._disconnected_at
+                keep = restart and (cutoff is not None or active is None or uid in active)
+                self._checkpoint(uid, cutoff or now, keep=keep)
+            return await self._flush_pending_voice()
 
     @tasks.loop(seconds=300)
     async def periodic_voice_save(self) -> None:
@@ -290,6 +372,12 @@ class UserStatsTracker(commands.Cog):
     async def _before_daily_transfer(self) -> None:
         await self.bot.wait_until_ready()
 
+    def _delivery_guild(self) -> discord.Guild | None:
+        if self._disconnected_at is not None or self._guild_unavailable or not self.bot.is_ready():
+            return None
+        guild = self.bot.guilds[0] if self.bot.guilds else None
+        return guild if guild and not guild.unavailable else None
+
     @tasks.loop(minutes=5)
     async def wrapped_scheduler(self) -> None:
         """Продолжает доставку наступивших после активации периодов независимо друг от друга."""
@@ -297,6 +385,11 @@ class UserStatsTracker(commands.Cog):
             periods = await self.wrapped_delivery.due_periods(get_settings().user_stats.schedule)
         except Exception:
             logger.exception("Доставка Wrapped заблокирована: не удалось прочитать журнал")
+            return
+        if not periods or self._delivery_guild() is None or self._pending_voice:
+            return
+        activity = self.bot.get_cog("ActivityTracker")
+        if activity is not None and not getattr(activity, "reports_ready", True):
             return
         outcomes = await asyncio.gather(
             *(self._deliver_wrapped_period(period) for period in periods), return_exceptions=True
@@ -475,9 +568,9 @@ class UserStatsTracker(commands.Cog):
 
     async def _broadcast_personal_wrapped(self, year: int) -> None:
         """Продолжает сохранённую персональную рассылку, не повторяя доставленные карточки."""
-        guild = self.bot.guilds[0] if self.bot.guilds else None
+        guild = self._delivery_guild()
         if guild is None:
-            raise RuntimeError("Сервер персонального Wrapped ещё недоступен")
+            return
         if self.bot.user is None:
             raise RuntimeError("Discord ещё не предоставил пользователя бота")
         cfg = get_settings().user_stats
@@ -494,7 +587,7 @@ class UserStatsTracker(commands.Cog):
             ]
 
         active_ids = await self.wrapped_delivery.personal_recipients(year, discover)
-        if not active_ids:
+        if not active_ids or self._delivery_guild() is not guild:
             return
 
         # При возобновлении уже доставленные карточки тоже участвуют в расчёте редкости.
@@ -507,16 +600,23 @@ class UserStatsTracker(commands.Cog):
         sent = 0
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
             for user_id in active_ids:
+                # После нового READY старый кэш неполон. Нельзя записать пропуск навсегда.
+                if self._delivery_guild() is not guild:
+                    logger.info("Рассылка за %s приостановлена до восстановления сервера", year)
+                    return
+                recipient = guild.get_member(user_id)
 
-                async def destination(uid: int = user_id) -> discord.DMChannel:
-                    member = guild.get_member(uid)
+                async def destination(
+                    member: discord.Member | None = recipient,
+                ) -> discord.DMChannel:
                     if member is None or member.bot:
                         raise RecipientUnavailable()
                     return await member.create_dm()
 
-                async def prepare(uid: int = user_id) -> PreparedWrapped:
+                async def prepare(
+                    uid: int = user_id, member: discord.Member | None = recipient
+                ) -> PreparedWrapped:
                     nonlocal cards
-                    member = guild.get_member(uid)
                     if member is None or member.bot or uid not in member_ids:
                         raise RecipientUnavailable()
                     if cards is None:
