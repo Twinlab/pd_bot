@@ -1,6 +1,6 @@
-"""Проверки личного меню, видимости и срока действия статусов."""
+"""Публичная сводка, обновление другим участником и приватные действия меню."""
 
-import asyncio
+import re
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -9,7 +9,7 @@ import discord
 import pytest
 
 from cogs.help import HelpEntry, HelpView
-from cogs.who import Availability, FreeModal, WhoCog, WhoView, _deadline, _pages, setup
+from cogs.who import WhoButton, WhoCog, WhoView, _lines, setup
 from utils.room import open_parties, panel_url, plain_label
 from utils.time_utils import MOSCOW_TZ
 from utils.ui.testing import joined_text
@@ -44,7 +44,9 @@ def room():
 
 
 def button(view, label):
-    return next(x for x in view.walk_children() if getattr(x, "label", None) == label)
+    return next(
+        x for x in view.walk_children() if getattr(getattr(x, "item", x), "label", None) == label
+    )
 
 
 def home(r):
@@ -78,16 +80,21 @@ def test_who_shows_only_games_and_joinable_voice(room):
             id=uid, mention=f"<#{uid}>", members=[one, bot] if uid == 8 else [hidden]
         )
         channel.permissions_for.return_value = SimpleNamespace(view_channel=view, connect=connect)
+        channel.overwrites = {}
         g.voice_channels.append(channel)
     g.afk_channel = g.voice_channels[-1]
-    text = _pages(room.viewer, {}, [])[0]
-    assert "Dota 2 · 2" in text and "Аня · Боря" in text
+    text = "\n".join(_lines(g, []))
+    assert "🎮 **Dota 2** (2) — Аня, Боря" in text and len(text.splitlines()) == 2
     assert "<#8>" in text
     assert not any(
         w in text for w in ("Тень", "Секрет", "Робот", "Личный статус", "<#9>", "<#10>", "<#11>")
     )
+    g.voice_channels[0].permissions_for.assert_called_with(g.default_role)
+    g.voice_channels[0].overwrites = {1: discord.PermissionOverwrite(connect=False)}
+    assert "<#8>" not in "\n".join(_lines(g, []))
+    g.voice_channels[0].overwrites = {}
     g.voice_channels[0].permissions_for.return_value.connect = False
-    assert "<#8>" not in _pages(room.viewer, {}, [])[0]
+    assert "<#8>" not in "\n".join(_lines(g, []))
 
 
 def test_label_does_not_inject_mentions_or_links():
@@ -96,99 +103,46 @@ def test_label_does_not_inject_mentions_or_links():
     assert plain_label("А" * 100, 10).endswith("…")
 
 
-@pytest.mark.parametrize(
-    ("value", "hours"), [("23:30", 1), ("00:30", 2), ("10:30", 12), ("1:30", 3)]
-)
-def test_midnight(value, hours):
-    now = datetime(2026, 12, 31, 22, 30, tzinfo=MOSCOW_TZ)
-    assert _deadline(value, now) == now + timedelta(hours=hours)
-
-
-@pytest.mark.parametrize("value", ["24:30", "10:60", "22:30", "10:31", "oops", "9:1", "-1:20", ""])
-def test_reject_bad_deadline(value):
-    with pytest.raises(ValueError):
-        _deadline(value, datetime(2026, 12, 31, 22, 30, tzinfo=MOSCOW_TZ))
-
-
-async def test_open_private_set_refresh_and_clear(room):
-    r = room
-    await r.who.who.callback(r.who, r.inter)
-    sent = r.inter.response.send_message.await_args.kwargs
-    assert sent["ephemeral"] and sent["allowed_mentions"].everyone is False
+async def test_public_refresh_and_party_by_another_member(room):
+    await room.who.who.callback(room.who, room.inter)
+    sent = room.inter.response.send_message.await_args.kwargs
+    assert sent["ephemeral"] is False and sent["allowed_mentions"].everyone is False
     view = sent["view"]
     assert "Пока тихо" in joined_text(view)
-    await button(view, "Я свободен").callback(r.inter)
-    modal = r.inter.response.send_modal.await_args.args[0]
-    assert isinstance(modal, FreeModal)
-    deadline = (datetime.now(MOSCOW_TZ) + timedelta(hours=2)).strftime("%H:%M")
-    modal.until._value = deadline
-    modal.game._value = "Dota 2"
-    await modal.on_submit(r.inter)
-    assert r.who.free[1].game == "Dota 2"
-    assert "Свободны" in joined_text(view)
-    assert "Лис · Dota 2" in joined_text(view)
-    assert FreeModal(view).game.default == "Dota 2"
-    await button(view, "Снять статус").callback(r.inter)
-    assert not r.who.free and not r.who._timers
-    r.guild.members.append(member(r.guild, 2, "Новый", "CS2"))
-    await button(view, "Обновить").callback(r.inter)
-    assert "CS2" in joined_text(view)
-    await view.on_timeout()
-    assert "устарел" in joined_text(view)
-    view.message.edit.assert_awaited_once()
-
-
-async def test_only_owner_and_no_overwrite_on_error(room):
-    r = room
-    v = WhoView(r.who, 1)
-    v.render(r.viewer)
-    modal = FreeModal(v)
-    with patch("cogs.who.safe_send_error") as err:
-        modal.until._value = "45:00"
-        await modal.on_submit(r.inter)
-        assert not r.who.free
-        r.inter.user = member(r.guild, 2, "Друг")
-        assert not await v.interaction_check(r.inter)
-        await modal.on_submit(r.inter)
-        assert err.await_count == 3 and not r.who.free
-        r.inter.user = r.viewer
-        r.cogs.clear()
-        assert not await v.interaction_check(r.inter)
-
-
-async def test_renew_expire_leave_and_shutdown(room):
-    who = room.who
-
-    def soon(delay):
-        return Availability(datetime.now(MOSCOW_TZ) + timedelta(seconds=delay), "")
-
-    who.set_free(1, soon(3600))
-    first = who._timers[1]
-    who.set_free(1, soon(0.02))
-    assert first.cancelled()
-    async with asyncio.timeout(2):
-        while who.free:
-            await asyncio.sleep(0.01)
-    assert not who._timers
-    who.set_free(1, soon(60))
-    await who.on_member_remove(room.viewer)
-    assert not who.free
-    who.set_free(1, soon(60))
-    await who.cog_unload()
-    assert not who.free and not who._timers
+    assert [x.item.label for x in view.walk_children() if isinstance(x, WhoButton)] == [
+        "Обновить",
+        "Собрать пати",
+    ]
+    assert view.is_persistent()
+    other = member(room.guild, 2, "Друг", "Dota 2")
+    room.guild.members.append(other)
+    room.inter.user = other
+    old = button(view, "Обновить")
+    match = re.fullmatch(r"who:(?P<action>refresh):(?P<page>0)", old.item.custom_id)
+    restored = await WhoButton.from_custom_id(room.inter, old.item, match)
+    await restored.callback(room.inter)
+    edited = room.inter.response.edit_message.await_args.kwargs
+    assert edited["allowed_mentions"].everyone is False
+    assert "🎮 **Dota 2** — Друг" in joined_text(edited["view"])
+    room.inter.response.send_message.assert_awaited_once()
+    party = SimpleNamespace(open_setup=AsyncMock())
+    room.cogs["PartyCog"] = party
+    await button(view, "Собрать пати").callback(room.inter)
+    party.open_setup.assert_awaited_once_with(room.inter)
 
 
 async def test_long_roster_and_page_clamping(room):
     room.guild.members = [member(room.guild, i, "я" * 31, f"Игра {i}") for i in range(160)]
-    view = WhoView(room.who, 1)
-    view.render(room.viewer)
+    view = WhoView(room.bot, room.viewer)
     assert view.content_length() < 4000
-    assert button(view, "Назад").disabled
+    assert button(view, "Назад").item.disabled
     await button(view, "Дальше").callback(room.inter)
-    assert view.page == 1
+    second = room.inter.response.edit_message.await_args.kwargs["view"]
+    assert second.page == 1
     room.guild.members = [room.viewer]
-    await button(view, "Обновить").callback(room.inter)
-    assert view.page == 0 and "Пока тихо" in joined_text(view)
+    await button(second, "Обновить").callback(room.inter)
+    final = room.inter.response.edit_message.await_args.kwargs["view"]
+    assert final.page == 0 and "Пока тихо" in joined_text(final)
 
 
 async def test_home_shortcuts_and_role_visibility(room):
@@ -213,7 +167,8 @@ async def test_home_shortcuts_and_role_visibility(room):
             "ephemeral": True,
             "accounts": expected,
         }
-    await button(view, "Кто играет?").callback(r.inter)
+    await button(view, "Кто играет? · в чат").callback(r.inter)
+    assert r.inter.response.send_message.await_args.kwargs["ephemeral"] is False
     assert isinstance(r.inter.response.send_message.await_args.kwargs["view"], WhoView)
     with patch("cogs.help.safe_send_error") as err:
         await button(view, "Очередь").callback(r.inter)
@@ -253,9 +208,15 @@ async def test_parties_check_visibility_order_and_use_same_form(room):
     r.guild.get_role.side_effect = lambda i: SimpleNamespace(name=f"Роль{i}")
     rows = open_parties(r.bot, r.viewer)
     assert len(rows) == 2 and "Роль1" in rows[0] and "Роль4" in rows[1]
-    for view in [home(r), WhoView(r.who, 1)]:
-        if isinstance(view, WhoView):
-            view.render(r.viewer)
+    r.guild.channels = [
+        SimpleNamespace(id=i, permissions_for=access(i).permissions_for, overwrites={})
+        for i in (1, 2, 3, 4)
+    ]
+    r.guild.threads = []
+    r.guild.channels[-1].overwrites = {1: discord.PermissionOverwrite(view_channel=False)}
+    public = WhoView(r.bot, r.viewer)
+    assert "Роль1" in joined_text(public) and "Роль4" not in joined_text(public)
+    for view in [home(r), public]:
         assert "Роль3" not in joined_text(view)
         await button(
             view, "Создать сбор" if isinstance(view, HelpView) else "Собрать пати"
@@ -304,4 +265,19 @@ async def test_who_registered_for_guild_only():
     await setup(bot)
     assert bot.tree.get_command("who").guild_only
     assert bot.get_command("who") is None
+    assert WhoButton.__discord_ui_compiled_template__ in bot._connection._view_store._dynamic_items
     await bot.remove_cog("WhoCog")
+    assert (
+        WhoButton.__discord_ui_compiled_template__ not in bot._connection._view_store._dynamic_items
+    )
+
+
+async def test_full_game_roster_keeps_title_on_every_page(room):
+    room.guild.members = [member(room.guild, i, "A" * 28 + str(i), "CS2") for i in range(180)]
+    first = WhoView(room.bot, room.viewer)
+    last = WhoView(room.bot, room.viewer, 999)
+    assert last.page > 0
+    for page in (first, last):
+        assert "🎮 **CS2** (180)" in joined_text(page)
+        assert page.content_length() < 4000
+    assert "A" * 28 + "99" in joined_text(last)

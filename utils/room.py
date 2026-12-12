@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, cast
 import discord
 from discord.ext import commands
 
+from utils.channel_permissions import public_message_channel_ids
 from utils.error_handler import safe_send_error
 from utils.time_utils import MOSCOW_TZ
 
@@ -32,12 +33,13 @@ def panel_url(member: discord.Member, channel_id: int, message_id: int) -> str |
     return f"https://discord.com/channels/{member.guild.id}/{channel_id}/{message_id}"
 
 
-def open_parties(bot: commands.Bot, member: discord.Member) -> list[str]:
+def open_parties(bot: commands.Bot, member: discord.Member, *, public: bool = False) -> list[str]:
     """Собирает ссылки на доступные незавершённые сборы, начиная с ближайшего."""
     cog = cast("PartyCog | None", bot.get_cog("PartyCog"))
     if cog is None:
         return []
     now = datetime.now(UTC)
+    allowed = public_message_channel_ids(member.guild) if public else None
     links = []
     for party in sorted(cog.manager.all_active(), key=lambda p: p.deadline):
         if party.finalized or party.guild_id != member.guild.id or party.deadline <= now:
@@ -45,6 +47,8 @@ def open_parties(bot: commands.Bot, member: discord.Member) -> list[str]:
         try:
             cog.ensure_available(party.id)
         except RuntimeError:
+            continue
+        if allowed is not None and party.channel_id not in allowed:
             continue
         url = panel_url(member, party.channel_id, party.public_message_id)
         if url is None:

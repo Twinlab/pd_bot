@@ -296,7 +296,7 @@ class _Shortcut(discord.ui.Button["HelpView"]):
         self.action = action
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        """Каждый переход открывает личную панель, не меняя исходную справку."""
+        """Открывает выбранное действие, сохраняя личную справку."""
         member = interaction.user
         if not isinstance(member, discord.Member):
             await safe_send_error(interaction, "Открой меню на сервере.")
@@ -351,14 +351,14 @@ def _home(
 
     group: discord.ui.ActionRow = discord.ui.ActionRow()
     if "who" in entries:
-        group.add_item(_Shortcut("Кто играет?", "who", primary=True))
+        group.add_item(_Shortcut("Кто играет? · в чат", "who", primary=True))
     if "party" in entries:
         parties = open_parties(bot, member)
         text = "Открытых сборов пока нет. Соберём своих?"
         if parties:
             text = "**Сейчас собирают**\n" + "\n".join(parties[:3])
             if len(parties) > 3:
-                text += f"\nЕщё {len(parties) - 3} · все сборы в {command('who')}"
+                text += f"\nЕщё {len(parties) - 3} · общедоступные в {command('who')}"
         container.add_item(discord.ui.TextDisplay(text))
         group.add_item(_Shortcut("Создать сбор", "party"))
     if group.children:
