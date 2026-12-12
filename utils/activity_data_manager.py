@@ -1,4 +1,4 @@
-"""Менеджер данных для отслеживания игровой активности пользователей с использованием Tortoise ORM."""
+"""Дневная и месячная статистика игрового времени."""
 
 import logging
 from collections import defaultdict
@@ -15,7 +15,7 @@ logger = logging.getLogger("bot.utils.activity_data_manager")
 
 
 class ActivityDataManager:
-    """Управляет данными об игровой активности пользователей с использованием Tortoise ORM."""
+    """Учитывает игровое время и переносит дневные записи в месячные итоги."""
 
     def __init__(self) -> None:
         """Инициализирует менеджер данных активности."""
@@ -29,13 +29,7 @@ class ActivityDataManager:
         *,
         target_date: date | None = None,
     ) -> None:
-        """Обновляет дневную статистику активности в БД.
-
-        Добавляет время к записи за текущий день или создает новую.
-        Защищено от race condition: если параллельный вызов успевает создать
-        запись между нашими update(→0) и create(), второй create() получит
-        IntegrityError, и мы повторяем update — теперь строка уже существует
-        и наша дельта прибавится атомарно.
+        """Атомарно прибавляет игровое время к дневной статистике пользователя.
 
         Args:
             user_id: ID пользователя Discord.
@@ -49,12 +43,10 @@ class ActivityDataManager:
         target_date_str = (target_date or moscow_today()).isoformat()
 
         try:
-            # Шаг 1: пытаемся обновить существующую запись атомарно через F-выражение.
             updated_count = await DailyActivity.filter(
                 discord_user_id=user_id, game_name=game_name, date=target_date_str
             ).update(seconds_played_today=F("seconds_played_today") + elapsed_seconds)
 
-            # Шаг 2: если строки не было — создаём, защищаясь от race condition.
             if not updated_count:
                 try:
                     await DailyActivity.create(
@@ -64,8 +56,7 @@ class ActivityDataManager:
                         seconds_played_today=elapsed_seconds,
                     )
                 except IntegrityError:
-                    # Конкурирующий вызов успел создать запись между нашими
-                    # update→0 и create(). Повторяем update — теперь строка есть.
+                    # Между UPDATE и INSERT другой вызов мог создать ту же строку.
                     logger.debug(
                         "Race condition в update_activity для %s/%s/%s — повторяем update",
                         user_id,
@@ -87,15 +78,14 @@ class ActivityDataManager:
     async def get_daily_stats(
         self, target_date: date, *, strict: bool = False
     ) -> dict[int, dict[str, int]]:
-        """Получает всю статистику активности за указанную дату из БД.
+        """Возвращает игровое время всех пользователей за день.
 
         Args:
             target_date: Дата, за которую нужно получить статистику.
             strict: Передавать ошибку чтения вызывающему коду вместо пустой статистики.
 
         Returns:
-            Словарь вида {user_id: {game_name: seconds}}, содержащий статистику
-            активности всех пользователей за указанную дату.
+            Игровое время в секундах по пользователям и играм.
         """
         target_date_str = target_date.isoformat()
         daily_stats: dict[int, dict[str, int]] = defaultdict(dict)
@@ -123,14 +113,7 @@ class ActivityDataManager:
             return {}
 
     async def get_pending_daily_dates(self, before_date: date) -> list[date]:
-        """Возвращает даты дневной статистики, которые пора перенести в месяц.
-
-        Args:
-            before_date: Верхняя граница без включения. Текущий день не возвращается.
-
-        Returns:
-            Отсортированный список дат старше ``before_date``.
-        """
+        """Возвращает даты неперенесённых записей до ``before_date`` в порядке возрастания."""
         try:
             raw_dates = (
                 await DailyActivity.filter(date__lt=before_date.isoformat())
@@ -151,12 +134,7 @@ class ActivityDataManager:
         return sorted(set(pending_dates))
 
     async def transfer_daily_to_monthly(self, target_date: date) -> bool:
-        """Переносит агрегированные данные из daily_activity за указанную дату в monthly_activity.
-
-        Также удаляет перенесенные дневные записи. Выполняется в одной транзакции.
-
-        Args:
-            target_date: Дата, за которую нужно перенести данные.
+        """В одной транзакции добавляет данные за день к месячным итогам и удаляет дневные строки.
 
         Returns:
             True в случае успеха, False при ошибке.
@@ -169,16 +147,7 @@ class ActivityDataManager:
             from tortoise.transactions import in_transaction
 
             async with in_transaction():
-                # 1. Получаем данные для агрегации
-                # Tortoise ORM пока не поддерживает сложные INSERT INTO ... SELECT ... GROUP BY
-                # через ORM методы напрямую так же эффективно как raw SQL.
-                # Но мы можем сделать это в два шага: SELECT + (UPDATE/INSERT)
-
-                # Получаем сгруппированные данные за день
-                # Нам нужно сгруппировать по user_id и game_name и просуммировать секунды
-                # Но daily_activity уже уникальна по user_id, game_name, date.
-                # Так как мы фильтруем по одной дате, группировка не нужна, просто берем все записи.
-
+                # За один день пара «пользователь, игра» уникальна, группировка не нужна.
                 daily_records = await DailyActivity.filter(
                     date=target_date_str, seconds_played_today__gt=0
                 ).all()
@@ -187,8 +156,6 @@ class ActivityDataManager:
                     logger.debug("Нет данных за %s для переноса.", target_date_str)
                     return True
 
-                # Преимущественно UPDATE → INSERT новых: на горячих юзерах большинство строк
-                # уже есть, и оптом обновлять-вставлять заметно быстрее, чем по одному.
                 existing = await MonthlyActivity.filter(
                     year=year,
                     month=month,
@@ -220,8 +187,6 @@ class ActivityDataManager:
                                 total_seconds_in_month=record.seconds_played_today,
                             )
                         )
-                        # Чтобы не пытаться вставить дубль ещё раз в том же батче,
-                        # если в daily вдруг есть две записи с тем же ключом.
                         existing_keys.add(key)
 
                 if to_create:
@@ -234,7 +199,6 @@ class ActivityDataManager:
                     f"создано: {len(to_create)})."
                 )
 
-                # 2. Удаляем обработанные записи из daily_activity
                 await DailyActivity.filter(date=target_date_str).delete()
                 logger.info(f"Удалены записи из daily_activity за {target_date_str}.")
 
@@ -248,17 +212,7 @@ class ActivityDataManager:
             return False
 
     async def get_monthly_stats(self, user_id: int, year: int, month: int) -> dict[str, int]:
-        """Получает статистику активности пользователя за указанный месяц и год из БД.
-
-        Args:
-            user_id: ID пользователя Discord.
-            year: Год, за который нужно получить статистику.
-            month: Месяц, за который нужно получить статистику.
-
-        Returns:
-            Словарь вида {game_name: seconds}, содержащий статистику
-            активности пользователя за указанный месяц.
-        """
+        """Возвращает игровое время из месячной таблицы в секундах по играм."""
         user_stats: dict[str, int] = {}
         try:
             activities = await MonthlyActivity.filter(
@@ -283,17 +237,16 @@ class ActivityDataManager:
     async def get_aggregated_monthly_stats(
         self, year: int, month: int, *, strict: bool = False, include_pending: bool = False
     ) -> dict[int, dict[str, int]]:
-        """Получает всю статистику активности за указанный месяц и год из БД.
+        """Возвращает игровое время всех пользователей за месяц.
 
         Args:
-            year: Год, за который нужно получить статистику.
-            month: Месяц, за который нужно получить статистику.
+            year: Год отчёта.
+            month: Номер месяца.
             strict: Передавать ошибку чтения вызывающему коду.
             include_pending: Учитывать ещё не перенесённые дневные записи в одном снимке.
 
         Returns:
-            Словарь вида {user_id: {game_name: seconds}}, содержащий статистику
-            активности всех пользователей за указанный месяц.
+            Игровое время в секундах по пользователям и играм.
         """
         if include_pending:
             from utils.wrapped_data_manager import WrappedDataManager
@@ -378,19 +331,9 @@ class ActivityDataManager:
         return dict(user_stats)
 
     async def get_all_time_stats(self, user_id: int) -> dict[str, int]:
-        """Получает суммарную статистику активности пользователя за всё время из БД.
-
-        Args:
-            user_id: ID пользователя Discord.
-
-        Returns:
-            Словарь вида {game_name: seconds}, содержащий суммарную статистику
-            активности пользователя за всё время.
-        """
+        """Суммирует игровое время пользователя за весь период, включая дневные записи."""
         user_stats: dict[str, int] = defaultdict(int)
         try:
-            # 1. Суммируем данные из monthly_activity
-            # Используем annotate для группировки и суммирования
             monthly_sums = (
                 await MonthlyActivity.filter(discord_user_id=user_id, total_seconds_in_month__gt=0)
                 .group_by("game_name")

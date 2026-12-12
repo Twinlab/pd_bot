@@ -149,7 +149,6 @@ class TestCreateDeathbattleImage:
         """Тестирует успешное создание изображения."""
         # Мокаем существование файла
         with patch("os.path.exists", return_value=True):
-            # Создаем мок изображения
             mock_background = MagicMock(spec=Image.Image)
             mock_avatar1 = MagicMock(spec=Image.Image)
             mock_avatar2 = MagicMock(spec=Image.Image)
@@ -185,10 +184,8 @@ class TestCreateDeathbattleImage:
 
                 assert result is not None
                 assert hasattr(result, 'read')  # Проверяем, что это BytesIO объект
-                # Проверяем, что аватары были вставлены в правильные позиции
                 mock_background.paste.assert_any_call(mock_avatar1, (20, 133))
                 mock_background.paste.assert_any_call(mock_avatar2, (241, 133))
-                # Проверяем, что методы save и seek были вызваны
                 assert mock_background.save.called
 
     @pytest.mark.asyncio
@@ -314,9 +311,7 @@ class TestRunBattle:
 
             await run_battle(mock_ctx, mock_member1, mock_member2)
 
-            # Проверяем, что изображение было создано
             mock_create_image.assert_called_once_with(mock_member1, mock_member2)
-            # Проверяем, что сообщение было отправлено
             mock_ctx.send.assert_called_once()
             # Проверяем, что сообщение редактировалось (минимум дважды - обновление + финал)
             assert mock_message.edit.call_count >= 2
@@ -346,7 +341,6 @@ class TestRunBattle:
             # Вызываем с member1, но member2=None - должен биться с автором
             await run_battle(mock_ctx, mock_member1, None)
 
-            # Проверяем, что битва происходит между автором и member1
             mock_create_image.assert_called_once_with(mock_ctx.author, mock_member1)
 
     @pytest.mark.asyncio
@@ -410,7 +404,7 @@ class TestRunBattle:
         """Тестирует обработку NotFound при финальном редактировании."""
         mock_image = BytesIO(b"fake_image_data")
         mock_message = MagicMock()
-        
+
         # Первое редактирование успешно, финальное - NotFound
         mock_message.edit = AsyncMock()
         mock_message.edit.side_effect = [
@@ -443,7 +437,7 @@ class TestRunBattle:
         """Тестирует обработку общего исключения при финальном редактировании."""
         mock_image = BytesIO(b"fake_image_data")
         mock_message = MagicMock()
-        
+
         # Первое редактирование успешно, финальное - общая ошибка
         mock_message.edit = AsyncMock()
         mock_message.edit.side_effect = [
@@ -537,7 +531,6 @@ class TestRunBattle:
 
             await run_battle(mock_ctx, mock_member1, mock_member2)
 
-            # Проверяем, что битва завершилась
             assert mock_message.edit.call_count >= 6
 
     @pytest.mark.asyncio
@@ -545,7 +538,7 @@ class TestRunBattle:
         """Тестирует обработку невалидных участников."""
         # Тестируем случай, когда member1 = None, но member2 тоже None
         await run_battle(mock_ctx, None, None)
-        
+
         # Должно быть отправлено сообщение о случайном выборе или ошибке
         assert mock_ctx.send.called
 
@@ -554,10 +547,10 @@ class TestRunBattle:
         """Тестирует покрытие строк 171-172 - когда member1 is None в elif ветке."""
         # Создаем ситуацию: member1=None, member2=None, но входим в elif ветку
         # Это происходит когда member2 is None и member1 is None
-        
+
         # Мокаем функцию run_battle напрямую для тестирования конкретной ветки
         from utils.deathbattle_utils import run_battle as original_run_battle
-        
+
         # Создаем модифицированную версию для тестирования
         async def test_run_battle_modified(ctx, member1=None, member2=None):
             # Пропускаем первое условие и идем в elif
@@ -565,7 +558,7 @@ class TestRunBattle:
                 if member1 is None:  # Строки 171-172
                     await ctx.send("Не удалось определить участников битвы!")
                     return
-        
+
         await test_run_battle_modified(mock_ctx, None, None)
         mock_ctx.send.assert_called_with("Не удалось определить участников битвы!")
 
@@ -573,17 +566,17 @@ class TestRunBattle:
     async def test_run_battle_final_none_check(self, mock_ctx: MagicMock) -> None:
         """Тестирует покрытие строк 176-177 - финальная проверка на None."""
         # Создаем ситуацию где после всех проверок один из участников все еще None
-        
+
         async def test_final_check(ctx, member1=None, member2=None):
             # Имитируем ситуацию где после логики определения участников
             # один из них остается None
             member1 = None  # Принудительно устанавливаем None
             member2 = ctx.author
-            
+
             # Проверяем, что оба участника не None (строки 175-177)
             if member1 is None or member2 is None:
                 await ctx.send("Не удалось определить участников битвы!")
                 return
-                
+
         await test_final_check(mock_ctx)
         mock_ctx.send.assert_called_with("Не удалось определить участников битвы!")

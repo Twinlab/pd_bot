@@ -1,12 +1,4 @@
-"""Ког для отслеживания стримов на Twitch и отправки уведомлений в Discord каналы.
-
-Этот модуль отвечает за:
-- Добавление и удаление Twitch-стримеров для отслеживания.
-- Периодическую проверку статуса отслеживаемых стримов через Twitch API.
-- Отправку уведомлений в заданные Discord каналы при начале стрима.
-- Кэширование информации о стримерах для оптимизации.
-- Управление списком отслеживаемых стримеров.
-"""
+"""Отслеживание каналов Twitch и уведомления о начале трансляций."""
 
 import asyncio
 import datetime
@@ -103,29 +95,19 @@ class TwitchCog(commands.Cog):
         self.bot = bot
         self.data_manager = TwitchDataManager()
 
-        # Получаем Twitch API ключи из конфигурации
         self.client_id = bot.settings.twitch_client_id or ""
         self.client_secret = bot.settings.twitch_client_secret or ""
 
-        # Проверяем наличие ключей и что они не пустые
         if not self.client_id.strip() or not self.client_secret.strip():
             logger.warning(self.bot.settings.messages.errors["twitch_api_not_configured"])
             self.twitch_api = None
         else:
             self.twitch_api = TwitchAPI(self.client_id, self.client_secret)
 
-        # Кеш для хранения информации о стримерах
-        self.streamers_cache: dict[
-            str, dict[str, Any]
-        ] = {}  # {username: {'user_id': str, 'is_live': bool, 'stream_data': dict[str, Any] | None}}
+        self.streamers_cache: dict[str, dict[str, Any]] = {}
 
-        # Получаем настройки из конфигурации
         settings = get_settings()
-
-        # Интервал проверки стримов (в секундах)
         self.check_interval = settings.twitch.check_interval
-
-        # Флаг для отслеживания первого запуска
         self.first_run = True
 
     async def cog_load(self) -> None:
@@ -133,12 +115,9 @@ class TwitchCog(commands.Cog):
 
         Инициализирует Twitch API и запускает фоновую задачу проверки статуса.
         """
-        # Инициализируем Twitch API
         if self.twitch_api:
             await self.twitch_api.initialize()
-            # Изменяем интервал задачи на значение из конфигурации
             self.check_streams.change_interval(seconds=self.check_interval)
-            # Запускаем фоновую задачу для проверки стримов
             self.check_streams.start()
         else:
             logger.warning(
@@ -152,19 +131,17 @@ class TwitchCog(commands.Cog):
         """
         logger.info("Выгрузка кога TwitchCog")
 
-        # Останавливаем фоновую задачу
         if self.check_streams.is_running():
             self.check_streams.cancel()
 
-        # Закрываем Twitch API
         if self.twitch_api:
             await self.twitch_api.close()
 
-    @tasks.loop(seconds=60)  # Будет изменено динамически
+    @tasks.loop(seconds=60)  # Интервал из настроек применяется в cog_load.
     async def check_streams(self) -> None:
         """Фоновая задача для проверки статуса стримов."""
         try:
-            # При первом запуске делаем паузу, чтобы бот успел полностью загрузиться
+            # Даём боту время на загрузку перед первым запросом к Twitch.
             if self.first_run:
                 self.first_run = False
                 settings = get_settings()
@@ -190,34 +167,26 @@ class TwitchCog(commands.Cog):
                 streamer["twitch_username"]: streamer for streamer in streamers
             }
 
-            # Получаем информацию о пользователях Twitch
             usernames = list(streamers_by_username.keys())
             if self.twitch_api is None:
                 logger.error("Twitch API не инициализирован")
                 return
             users = await self.twitch_api.get_users(usernames)
 
-            # Создаем словарь {username: user_id}
             user_ids_by_username = {}
             for user in users:
                 username = user["login"].lower()
                 user_ids_by_username[username] = user["id"]
 
-                # Обновляем Twitch ID в базе данных, если он отсутствует
                 streamer = streamers_by_username.get(username)
                 if streamer is not None and not streamer["twitch_id"]:
                     await self.data_manager.update_twitch_id(username, guild.id, user["id"])
 
-            # Получаем информацию о текущих стримах
             user_ids = [user["id"] for user in users]
             streams = await self.twitch_api.get_streams(user_ids)
-
-            # Создаем словарь {user_id: stream_data}
             streams_by_user_id = {stream["user_id"]: stream for stream in streams}
 
-            # Обновляем статус стримеров и отправляем уведомления
             for username, streamer_info in streamers_by_username.items():
-                # Пропускаем стримеров, которых нет в ответе API
                 if username not in user_ids_by_username:
                     logger.warning(f"Стример {username} не найден в Twitch API")
                     continue
@@ -320,7 +289,6 @@ class TwitchCog(commands.Cog):
         try:
             logger.info(f"НАЧАЛО: Отправка уведомления о стриме {username} в канал {channel_id}")
 
-            # Проверяем наличие необходимых ключей в stream_data
             required_keys = ["title", "user_name", "thumbnail_url", "game_name", "viewer_count"]
             if not stream_data or not all(key in stream_data for key in required_keys):
                 logger.error(
@@ -329,7 +297,6 @@ class TwitchCog(commands.Cog):
                 )
                 return False
 
-            # Проверяем, что бот готов
             if not self.bot.is_ready():
                 logger.error(f"Бот не готов при попытке отправить уведомление о стриме {username}")
                 return False
@@ -340,12 +307,10 @@ class TwitchCog(commands.Cog):
                 return False
             logger.info(f"Используем сервер: {guild.name} (ID: {guild.id})")
 
-            # Получаем объект канала
             channel = guild.get_channel(channel_id)
             if not isinstance(channel, discord.TextChannel):
                 logger.error(f"Не найден текстовый канал с ID {channel_id} на сервере {guild.name}")
 
-                # Пробуем найти канал по умолчанию
                 settings = get_settings()
                 default_channel_id = settings.channels.twitch
                 default_channel = guild.get_channel(default_channel_id)
@@ -434,7 +399,6 @@ class TwitchCog(commands.Cog):
             twitch_username: Имя пользователя Twitch
             channel: Канал для отправки уведомлений (по умолчанию - текущий канал)
         """
-        # Проверяем, инициализирован ли Twitch API
         if not self.twitch_api:
             settings = get_settings()
             await safe_send_error(
@@ -442,13 +406,11 @@ class TwitchCog(commands.Cog):
             )
             return
 
-        # Определяем канал для уведомлений
         settings = get_settings()
         default_channel_id = settings.channels.twitch
         if channel:
             notification_channel = channel
         else:
-            # Пытаемся найти канал по умолчанию
             default_channel = (
                 interaction.guild.get_channel(default_channel_id) if interaction.guild else None
             )
@@ -458,18 +420,13 @@ class TwitchCog(commands.Cog):
                     f"Используется канал по умолчанию {default_channel.name} ({default_channel_id})"
                 )
             else:
-                # interaction.channel может быть GuildChannel, Thread, PrivateChannel
-                # Нам нужен TextChannel или его подклассы для отправки сообщений
                 if isinstance(interaction.channel, discord.TextChannel):
                     notification_channel = interaction.channel
                 else:
-                    # Если текущий канал не текстовый, пытаемся найти канал по умолчанию
-                    # или логируем ошибку и не продолжаем
                     logger.warning(
                         f"Текущий канал взаимодействия не текстовый ({type(interaction.channel)}). "
                         f"Канал по умолчанию {default_channel_id} не найден/не текстовый."
                     )
-                    # Отправляем сообщение об ошибке пользователю
                     msg = (
                         "Не удалось определить подходящий текстовый канал для уведомлений. "
                         "Укажите канал явно или убедитесь, что команда "
@@ -482,7 +439,6 @@ class TwitchCog(commands.Cog):
                     f"используется текущий канал {notification_channel.name}"
                 )
 
-        # Проверяем, существует ли пользователь Twitch
         user = await self.twitch_api.get_user_by_username(twitch_username)
         if not user:
             await safe_send_error(
@@ -490,14 +446,13 @@ class TwitchCog(commands.Cog):
             )
             return
 
-        # Добавляем стримера в базу данных
         if interaction.guild_id is None:
             await safe_send_error(interaction, "Ошибка: не удалось определить ID сервера.")
             return
         if isinstance(notification_channel, discord.TextChannel):
             channel_id = notification_channel.id
         else:
-            channel_id = 0  # или None, если поддерживается
+            channel_id = 0
             logger.warning(
                 "Канал для уведомлений не является TextChannel, используется channel_id=0"
             )
@@ -506,14 +461,12 @@ class TwitchCog(commands.Cog):
         )
 
         if success:
-            # Добавляем стримера в кеш
             self.streamers_cache[user["login"].lower()] = {
                 "user_id": user["id"],
                 "is_live": False,
                 "stream_data": None,
             }
 
-            # Проверяем, ведет ли стример стрим в данный момент
             is_live, stream_data = await self.twitch_api.is_user_live(user["id"])
             if is_live and stream_data is not None:
                 stream_data_cache = self.streamers_cache[user["login"].lower()]
@@ -598,7 +551,6 @@ class TwitchCog(commands.Cog):
             interaction: Объект взаимодействия Discord
             twitch_username: Имя пользователя Twitch
         """
-        # Удаляем стримера из базы данных
         if interaction.guild_id is None:
             await safe_send_error(interaction, "Ошибка: не удалось определить ID сервера.")
             return
@@ -628,7 +580,6 @@ class TwitchCog(commands.Cog):
         Args:
             interaction: Объект взаимодействия Discord
         """
-        # Получаем список отслеживаемых стримеров для этого сервера
         if interaction.guild_id is None:
             await safe_send_error(interaction, "Ошибка: не удалось определить ID сервера.")
             return
@@ -640,7 +591,6 @@ class TwitchCog(commands.Cog):
             )
             return
 
-        # Создаем эмбед со списком стримеров
         settings = get_settings()
         embed = discord.Embed(
             title="Отслеживаемые Twitch-стримеры",
@@ -648,7 +598,6 @@ class TwitchCog(commands.Cog):
             timestamp=datetime.datetime.now(UTC),
         )
 
-        # Группируем стримеров по каналу для уведомлений
         streamers_by_channel: dict[int, list[dict]] = {}
         for streamer in streamers:
             channel_id = streamer["channel_id"]
@@ -656,7 +605,6 @@ class TwitchCog(commands.Cog):
                 streamers_by_channel[channel_id] = []
             streamers_by_channel[channel_id].append(streamer)
 
-        # Добавляем информацию о стримерах в эмбед
         for channel_id, channel_streamers in streamers_by_channel.items():
             channel = interaction.guild.get_channel(channel_id) if interaction.guild else None
             channel_name = (
@@ -671,7 +619,7 @@ class TwitchCog(commands.Cog):
                 status = "🔴 В сети" if streamer["is_live"] else "⚫ Не в сети"
                 streamers_list.append(f"[{username}](https://twitch.tv/{username}) - {status}")
 
-            # Разбиваем список стримеров на чанки по 900 символов (с запасом)
+            # Оставляем запас до ограничения Discord на размер поля.
             chunk: list[str] = []
             chunk_len = 0
             for entry in streamers_list:
@@ -689,7 +637,6 @@ class TwitchCog(commands.Cog):
             if not streamers_list:
                 embed.add_field(name=f"Канал: {channel_name}", value="Нет стримеров", inline=False)
 
-        # Добавляем футер
         embed.set_footer(text=f"Всего отслеживается {len(streamers)} стримеров")
 
         await interaction.response.send_message(embed=embed, ephemeral=True)

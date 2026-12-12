@@ -101,8 +101,6 @@ async def test_personal_resume_sends_only_unfinished_recipient(tmp_path):
     tracker.bot.user.id = 42
     guild = MagicMock()
     tracker.bot.guilds = [guild]
-    tracker.stats_manager = MagicMock()
-    tracker.activity_manager = MagicMock()
     tracker.reactions_manager = MagicMock()
     tracker._fetch_avatar = AsyncMock(return_value=None)
     tracker._footnote = MagicMock(return_value=None)
@@ -139,7 +137,7 @@ async def test_personal_resume_sends_only_unfinished_recipient(tmp_path):
         patch(
             "cogs.user_stats.WrappedDataManager.get_year", new=AsyncMock(return_value=snapshot)
         ) as discover,
-        patch("cogs.user_stats.build_personal_wrapped", new=AsyncMock()),
+        patch("cogs.user_stats.build_personal_wrapped", autospec=True),
         patch("cogs.user_stats.render_personal_card", return_value=b"png"),
     ):
         clock.now.return_value = current
@@ -398,10 +396,7 @@ async def test_wrapped_summary_passes_public_channel_and_reaction_filters() -> N
     guild.members = [SimpleNamespace(id=8, bot=True), SimpleNamespace(id=9, bot=False)]
     tracker.bot = MagicMock()
     tracker.bot.guilds = [guild]
-    tracker.stats_manager = MagicMock()
-    tracker.activity_manager = MagicMock()
     tracker.reactions_manager = MagicMock()
-    tracker._footnote = MagicMock(return_value="PD Bot")
     settings = SimpleNamespace(
         user_stats=SimpleNamespace(top_limit=5, data_since="2026-06-01"),
         top_reactions=SimpleNamespace(
@@ -418,7 +413,7 @@ async def test_wrapped_summary_passes_public_channel_and_reaction_filters() -> N
             "cogs.user_stats.RoleReactionDataManager.get_message_info",
             AsyncMock(return_value=(10, 21)),
         ) as role_read,
-        patch("cogs.user_stats.build_server_wrapped", AsyncMock()) as builder,
+        patch("cogs.user_stats.build_server_wrapped", autospec=True) as builder,
     ):
         await tracker._server_summary("monthly", 2026, 8)
     role_read.assert_awaited_once_with(1, strict=True)

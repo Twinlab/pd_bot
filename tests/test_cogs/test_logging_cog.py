@@ -129,12 +129,9 @@ class TestSendFullLogAndStartTail:
         with patch("cogs.logging_cog.logger.error") as mock_logger_error:
             await logging_cog._send_full_log_and_start_tail()
 
-            # Проверяем, что self.log_channel не установлен
             assert logging_cog.log_channel is None
-            # Проверяем, что задача tail не запущена
             assert not logging_cog._tail_task_started
 
-            # Проверяем, что была попытка получить канал
             mock_bot.get_channel.assert_called_once_with(logging_cog.log_channel_id)
 
             # Проверяем правильность логирования
@@ -219,15 +216,12 @@ class TestSendFullLogAndStartTail:
 
         await logging_cog._send_full_log_and_start_tail()
 
-        # Проверяем, что файл логов был открыт для чтения
         mock_file_open.assert_any_call(logging_cog.log_file_path, encoding="utf-8", errors="ignore")
-        # Проверяем, что send_log_message был вызван
         logging_cog.send_log_message.assert_called_once()
         # Проверяем, что last_read_position обновлена
         mock_file_open().tell.assert_called()
         assert logging_cog.last_read_position == mock_file_open().tell()
 
-        # Проверяем, что задача tail запущена
         logging_cog.tail_log_file.start.assert_called_once()
         assert logging_cog._tail_task_started is True
         header = mock_text_channel.send.await_args.args[0]
@@ -250,13 +244,12 @@ class TestSendFullLogAndStartTail:
 
         line_content = "a" * (logging_cog.bot.settings.limits.max_message_length - 20)
         file_content = f"{line_content}\n{line_content}\n{line_content}\n"
-        
+
         with patch("builtins.open", mock_open(read_data=file_content)):
             await logging_cog._send_full_log_and_start_tail()
 
         # Ожидаем, что send_log_message будет вызван несколько раз
         assert logging_cog.send_log_message.call_count > 1
-        # Проверяем, что задача tail запущена
         logging_cog.tail_log_file.start.assert_called_once()
         assert logging_cog._tail_task_started is True
 
@@ -485,12 +478,10 @@ class TestSendLogMessage:
         message_content = "Line 1\nLine 2"
         await logging_cog.send_log_message(message_content)
 
-        # Проверяем, что format_json_log был вызван для каждой строки
         assert logging_cog.format_json_log.call_count == 2
         logging_cog.format_json_log.assert_any_call("Line 1")
         logging_cog.format_json_log.assert_any_call("Line 2")
 
-        # Проверяем, что send был вызван с отформатированным сообщением в блоке кода
         expected_formatted_msg = "formatted: Line 1\nformatted: Line 2"
         mock_text_channel.send.assert_called_once_with(f"```\n{expected_formatted_msg}\n```")
 
@@ -658,6 +649,5 @@ async def test_setup_function(mock_bot: commands.Bot):
     with patch("cogs.logging_cog.logger.info") as mock_logger_info:
         await setup_logging_cog(mock_bot)
         mock_bot.add_cog.assert_called_once()
-        # Проверяем, что переданный в add_cog объект является экземпляром LoggingCog
         assert isinstance(mock_bot.add_cog.call_args[0][0], LoggingCog)
         mock_logger_info.assert_called_once_with("Ког LoggingCog успешно загружен.")

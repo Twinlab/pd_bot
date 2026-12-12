@@ -13,18 +13,10 @@ if TYPE_CHECKING:
 
 
 def format_duration(milliseconds: int | float | None) -> str:
-    """Форматирует длительность из миллисекунд в строку ``MM:SS`` или ``HH:MM:SS``.
+    """Преобразует миллисекунды в ``MM:SS`` или ``HH:MM:SS``.
 
-    Wavelink хранит длительность треков в миллисекундах.
-
-    Args:
-        milliseconds: Длительность в миллисекундах. ``None`` означает прямую
-            трансляцию (livestream).
-
-    Returns:
-        Строка длительности. ``"LIVE"`` для прямых трансляций (``None``),
-        ``"00:00"`` для нулевых/отрицательных значений,
-        ``"?:??"`` при ошибке преобразования.
+    Для прямого эфира (``None``) возвращает ``LIVE``, для неположительной
+    длительности — ``00:00``, при ошибке преобразования — ``?:??``.
     """
     if milliseconds is None:
         return "LIVE"
@@ -69,7 +61,7 @@ def _requester_mention(track: wavelink.Playable, guild: discord.Guild | None) ->
 
 
 def _footer_for_player(player: wavelink.Player) -> str:
-    """Текст футера для now-playing: режим повтора, громкость, длина очереди."""
+    """Собирает строку с режимом повтора, громкостью и длиной очереди."""
     import wavelink as _wl
 
     mode_labels = {
@@ -81,11 +73,6 @@ def _footer_for_player(player: wavelink.Player) -> str:
     return f"{mode_text} · громкость: {player.volume}% · в очереди: {len(player.queue)}"
 
 
-# ---------------------------------------------------------------------------
-# Components V2 cards
-# ---------------------------------------------------------------------------
-
-# Тонкий разделитель между метаданными в одну строку (узкий пробел вокруг точки).
 _DOT = "\u2002·\u2002"
 
 
@@ -101,7 +88,7 @@ def _heading_block(
     text: str,
     thumbnail: str | None,
 ) -> None:
-    """Добавляет заголовок: ``Section`` с обложкой справа либо обычный ``TextDisplay``."""
+    """Добавляет заголовок с обложкой справа, если она доступна."""
     if thumbnail:
         container.add_item(discord.ui.Section(text, accessory=discord.ui.Thumbnail(thumbnail)))
     else:
@@ -113,7 +100,7 @@ def status_card(
     description: str = "",
     accent: discord.Colour | int | None = None,
 ) -> discord.ui.LayoutView:
-    """CV2-карточка короткого статуса (пауза/скип/громкость и т.п.).
+    """Собирает карточку состояния плеера.
 
     Args:
         title: Заголовок статуса (с эмодзи).

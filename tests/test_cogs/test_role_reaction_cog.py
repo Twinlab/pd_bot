@@ -92,7 +92,6 @@ def mock_data_manager(MockDataManager):
     manager.get_message_info = AsyncMock(return_value=None)
     manager.add_role_reaction = AsyncMock(return_value=True)
     manager.remove_role_reaction = AsyncMock(return_value=True)
-    manager.get_role_by_emoji = AsyncMock(return_value=None)
     manager.get_all_role_reactions = AsyncMock(return_value=[])
     return manager
 

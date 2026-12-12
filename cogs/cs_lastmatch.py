@@ -1,9 +1,4 @@
-"""Ког для просмотра информации о последних матчах CS2 (FACEIT).
-
-Команда ``/cslastmatch`` получает данные о последнем матче CS2 пользователя через
-FACEIT Data API и показывает их в виде Components V2 контейнера. Требует
-предварительной привязки аккаунта FACEIT в ``/profile`` → «Аккаунты».
-"""
+"""Карточка последнего матча CS2 по привязанным аккаунтам FACEIT."""
 
 import logging
 
@@ -11,9 +6,9 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from utils.cs_links_data_manager import CsLinksDataManager
 from utils.cs_match_utils import handle_cs_lastmatch
 from utils.error_handler import command_error_handler, safe_send_error
+from utils.profile_accounts_data_manager import ProfileAccountsDataManager
 
 logger = logging.getLogger("bot.cogs.cs_lastmatch")
 
@@ -24,7 +19,7 @@ class CsLastMatchCog(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         """Инициализирует ког CsLastMatchCog."""
         self.bot: commands.Bot = bot
-        self.links_manager = CsLinksDataManager()
+        self.links_manager = ProfileAccountsDataManager()
 
     async def send_last_match(
         self,
@@ -34,10 +29,10 @@ class CsLastMatchCog(commands.Cog):
         """Загружает привязки и отправляет карточку последнего матча."""
         target_user = member if member else ctx.author
         try:
-            links = await self.links_manager.get_links(target_user.id)
+            links = await self.links_manager.get_faceit_links(target_user.id)
         except Exception as e:
             await safe_send_error(ctx, "Ошибка при получении привязанных аккаунтов.")
-            logger.error(f"Ошибка при вызове cs links_manager.get_links: {e}", exc_info=True)
+            logger.error(f"Ошибка при вызове cs links_manager.get_faceit_links: {e}", exc_info=True)
             return
 
         await handle_cs_lastmatch(ctx, links, member)

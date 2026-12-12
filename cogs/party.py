@@ -1,21 +1,7 @@
-"""Ког сбора пати в игры через DM-кнопки.
+"""Сбор пати к назначенному времени с приглашениями в личных сообщениях.
 
-Команда ``/party`` открывает пошаговый эфемерный мастер: **роль** (выпадушка)
-→ **параметры** (модалка со свободным вводом времени, состава и комментария)
-→ **превью** с кнопкой **Опубликовать**. После публикации создаётся публичный
-embed в канале и рассылаются DM каждому участнику с указанной серверной ролью.
-В DM есть две кнопки: **Готов** и **Не готов**. Нажатие любой кнопки обновляет
-embed синхронно во всех личках и в публичном канале. К сбору можно приложить
-картинку (параметр ``image``).
-
-Когда основа набирается, стартует фаза **чека готовности**: каждый из основы
-должен ещё раз нажать **Подтверждаю** в течение окна; кто не успел — выбывает,
-его слот занимает первый из начинки (ему прилетает DM-нудж). По завершении
-бот пингует подтвердивших; если состав так и не собрался полностью —
-закрывает частичным составом, а при пустом — сообщением «никого не собрали».
-
-Админ-команды ``/party_block``, ``/party_unblock``, ``/party_blocklist``
-управляют чёрным списком пользователей, которым запрещено вызывать ``/party``.
+Запись в основной состав и резерв открыта до начала игры. Повторное
+подтверждение готовности поддерживается для старых сохранённых сборов.
 """
 
 import asyncio
@@ -615,8 +601,7 @@ class PartyCog(commands.Cog):
         channel = self.bot.get_channel(party.channel_id) if guild else None
         role = guild.get_role(party.role_id) if guild else None
 
-        # cancel() атомарно помечает финализированным и удаляет из активных —
-        # снимок ростера берём только после него, чтобы поздний клик не потерялся.
+        # Состав фиксируем после cancel(), чтобы учесть последние нажатия кнопок.
         async with self._state_lock:
             self.ensure_available()
             cancelled = await self.manager.cancel(party.id)
@@ -631,12 +616,10 @@ class PartyCog(commands.Cog):
             cancelled.final_notice_attempted = True
             await self._persist_locked()
 
-        # Имя роли, а не mention — иначе в финальном сообщении она выглядит как кликабельный
-        # пинг (даже с allowed_mentions roles=False это всё равно подсвечивается и раздражает).
+        # Discord подсвечивает упоминание роли даже при отключённых уведомлениях.
         role_name = role.name if role else f"роль #{party.role_id}"
 
-        # Если был чек готовности — пингуем только подтвердивших (полный состав или
-        # частичный). Иначе работает старая логика по списку «Готовы».
+        # В старых сборах с проверкой готовности уведомляем только подтвердивших участие.
         if cancelled.ready_check_started:
             roster = list(cancelled.confirmed)
             ready_pings = " ".join(f"<@{uid}>" for uid in roster)
@@ -678,13 +661,12 @@ class PartyCog(commands.Cog):
             except discord.HTTPException as e:
                 logger.warning(f"Не удалось отправить финальное сообщение пати {party.id}: {e}")
 
-        # Сначала снимаем кнопки в DM (с серым embed-ом), потом обновляем публичный.
         closing_ids = dict(cancelled.dm_message_ids)
         dm_ok = await self._disable_dm_buttons(cancelled)
         public_ok = await self._refresh_public_embed(cancelled)
         async with self._state_lock:
             if self._stopping:
-                # Старый callback может завершить HTTP после выгрузки: marker уже сохранён.
+                # После выгрузки старый обработчик не должен перезаписать сохранённое состояние.
                 return
             if (
                 dm_ok is not False
@@ -702,7 +684,6 @@ class PartyCog(commands.Cog):
         if deadline_task is not None and deadline_task is not asyncio.current_task():
             deadline_task.cancel()
         check_task = self._check_timers.pop(party.id, None)
-        # Отменяем sweep, только если финал пришёл не из него самого.
         if check_task is not None and check_task is not asyncio.current_task():
             check_task.cancel()
 
@@ -823,8 +804,7 @@ class PartyCog(commands.Cog):
         await self._refresh_public_embed(party)
 
         delivered = await self._send_dms(party, role, initiator)
-        # После рассылки нужно ещё раз обновить публичный embed — а заодно DM,
-        # вдруг счётчики уже изменились пока мы рассылали.
+        # Первые приглашённые могли ответить ещё до завершения рассылки.
         if not self._stopping and not party.finalized:
             await self._refresh_all_embeds(party)
         logger.info(

@@ -16,6 +16,11 @@
 *.tmp
 *.temp
 
+# Временные каталоги локальных прогонов pytest
+/.pytest_cache/
+/.pytest-*/
+/.tmp-tyan-tests-*/
+
 # Исключаем файлы настроек и личные данные
 config.json
 user_links.json

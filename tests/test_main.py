@@ -1,243 +1,196 @@
-"""Тесты для main.py."""
+"""Проверки запуска, синхронизации команд и корректной остановки PD Bot."""
 
 import asyncio
-import os
-import sys
+import runpy
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import discord
 import pytest
 
+import main
+from config import BotSettings
 
-class TestMainWithNewConfig:
-    """Тесты для main.py с новой системой конфигурации."""
+LOG_PATH = Path("logs/test.log")
 
-    @pytest.mark.asyncio
-    async def test_main_imports_successfully(self):
-        """Тест успешного импорта main.py с новой конфигурацией."""
-        # Патчим переменные окружения
-        with patch.dict(os.environ, {"BOT_TOKEN": "test_token", "STRATZ_API_KEY": "test_key"}):
-            # Патчим YAML файл
-            with patch("pathlib.Path.exists", return_value=False):
-                # Патчим другие зависимости
-                with patch("main.setup_logging"), patch("main.initialize_database"):
-                    # Импортируем main после патчинга
-                    import importlib
 
-                    if "main" in sys.modules:
-                        main_module = importlib.reload(sys.modules["main"])
-                    else:
-                        import main as main_module
+@pytest.fixture
+def settings() -> BotSettings:
+    return BotSettings(BOT_TOKEN="fake_token", BOT_PREFIX="?", GUILD_ID=None, _env_file=None)
 
-                    # Проверяем, что основные объекты созданы
-                    assert hasattr(main_module, "settings")
-                    assert hasattr(main_module, "bot")
-                    assert main_module.settings.bot_token == "test_token"
 
-    @pytest.mark.asyncio
-    async def test_load_cogs_with_new_config(self):
-        """Тест загрузки когов с новой системой конфигурации."""
-        # Патчим переменные окружения
-        with patch.dict(os.environ, {"BOT_TOKEN": "test_token", "STRATZ_API_KEY": "test_key"}):
-            with patch("pathlib.Path.exists", return_value=False):
-                # Создаем мок бота
-                mock_bot = MagicMock()
-                mock_bot.load_extension = AsyncMock()
+@pytest.fixture
+def bot(settings: BotSettings) -> main.MyBot:
+    return main.MyBot(settings, LOG_PATH)
 
-                # Патчим зависимости
-                with (
-                    patch("main.setup_logging"),
-                    patch("main.initialize_database"),
-                    patch("main.bot", mock_bot),
-                    patch("pathlib.Path.glob") as mock_glob,
-                ):
-                    # Настраиваем мок для Path.glob
-                    mock_glob.return_value = [
-                        Path("cogs/admin.py"),
-                        Path("cogs/activity.py"),
-                        Path("cogs/__init__.py"),
-                    ]
 
-                    # Импортируем и вызываем функцию
-                    import main as main_module
+def test_import_does_not_start_bot_or_read_configuration() -> None:
+    with (
+        patch("utils.logging_utils.setup_logging") as logs,
+        patch("config.get_settings") as config,
+        patch("discord.ext.commands.Bot.__init__", return_value=None) as create_bot,
+    ):
+        runpy.run_module("main")
 
-                    await main_module.load_cogs()
+    logs.assert_not_called()
+    config.assert_not_called()
+    create_bot.assert_not_called()
 
-                    # Проверяем, что load_extension был вызван
-                    assert mock_bot.load_extension.call_count >= 2
 
-    @pytest.mark.asyncio
-    async def test_main_function_with_new_config(self):
-        """Тест основной функции main с новой конфигурацией."""
-        # Патчим переменные окружения
-        with patch.dict(os.environ, {"BOT_TOKEN": "test_token", "STRATZ_API_KEY": "test_key"}):
-            with patch("pathlib.Path.exists", return_value=False):
-                # Создаем мок бота
-                mock_bot = MagicMock()
-                mock_bot.start = AsyncMock()
+def test_runtime_revision_uses_build_value_or_development(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BOT_REVISION", "  abc123  ")
+    assert main.get_runtime_revision() == "abc123"
+    monkeypatch.setenv("BOT_REVISION", "   ")
+    assert main.get_runtime_revision() == "development"
 
-                # Патчим зависимости
-                with (
-                    patch("main.setup_logging"),
-                    patch("main.initialize_database", AsyncMock()) as mock_init_db,
-                    patch("main.prune_expired_cache", AsyncMock()) as mock_prune_cache,
-                    patch("main.close_database", AsyncMock()) as mock_close_db,
-                    patch("main.load_cogs", AsyncMock()) as mock_load_cogs,
-                    patch("main.bot", mock_bot),
-                ):
-                    # Импортируем и вызываем функцию
-                    import main as main_module
 
-                    await main_module.main()
+def test_bot_uses_supplied_settings_and_log(bot: main.MyBot, settings: BotSettings) -> None:
+    assert bot.settings is settings
+    assert bot.command_prefix == "?"
+    assert bot.log_file_path == str(LOG_PATH)
+    assert isinstance(bot.tree, main.AppCommandTree)
+    assert bot.intents == discord.Intents.default() | discord.Intents(
+        message_content=True, messages=True, members=True, presences=True
+    )
 
-                    # Проверяем, что все функции были вызваны
-                    mock_init_db.assert_called_once()
-                    mock_prune_cache.assert_awaited_once()
-                    mock_load_cogs.assert_called_once()
-                    mock_bot.start.assert_called_once_with("test_token")
 
-    def test_bot_creation_with_new_config(self):
-        """Тест создания бота с новой системой конфигурации."""
-        # Патчим переменные окружения
-        with patch.dict(
-            os.environ, {"BOT_TOKEN": "test_token", "STRATZ_API_KEY": "test_key", "BOT_PREFIX": "?"}
-        ):
-            with patch("pathlib.Path.exists", return_value=False):
-                with patch("main.setup_logging"), patch("main.initialize_database"):
-                    # Импортируем main
-                    import importlib
+@pytest.mark.parametrize("token", ["", "test_token_here"])
+async def test_invalid_token_stops_before_bot_and_database(
+    settings: BotSettings, token: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    settings.bot_token = token
+    with (
+        patch("main.setup_logging", return_value=LOG_PATH),
+        patch("main.get_settings", return_value=settings),
+        patch("main.MyBot") as create_bot,
+        patch("main.initialize_database") as init_db,
+        pytest.raises(SystemExit) as exc,
+    ):
+        await main.main()
 
-                    if "main" in sys.modules:
-                        main_module = importlib.reload(sys.modules["main"])
-                    else:
-                        import main as main_module
+    assert exc.value.code == 1
+    assert "Токен бота (BOT_TOKEN) не найден в .env! Запуск невозможен." in caplog.messages
+    create_bot.assert_not_called()
+    init_db.assert_not_awaited()
 
-                    # Проверяем, что бот создан с правильным префиксом
-                    assert main_module.bot.command_prefix == "?"
-                    assert hasattr(main_module.bot, "settings")
 
-    def test_runtime_revision_uses_build_value_or_development(self) -> None:
-        import main as main_module
+async def test_load_cogs_in_order(bot: main.MyBot) -> None:
+    files = [Path(f"cogs/{name}.py") for name in ("admin", "activity", "__init__")]
+    with (
+        patch.object(Path, "glob", return_value=files),
+        patch.object(bot, "load_extension") as load,
+    ):
+        await main.load_cogs(bot)
 
-        with patch.dict(os.environ, {"BOT_REVISION": "abc123"}):
-            assert main_module.get_runtime_revision() == "abc123"
+    assert load.await_args_list == [
+        call("cogs.activity"),
+        call("cogs.admin"),
+        call("handlers.events"),
+        call("handlers.message_handler"),
+    ]
 
-        with patch.dict(os.environ, {"BOT_REVISION": "   "}):
-            assert main_module.get_runtime_revision() == "development"
 
-    @pytest.mark.asyncio
-    async def test_setup_hook_calls_sync(self):
-        """setup_hook делегирует синк команд в _sync_commands."""
-        import main as main_module
+@pytest.mark.parametrize("failed", ["cogs.activity", "handlers.events", "handlers.message_handler"])
+async def test_failed_extension_stops_loading(bot: main.MyBot, failed: str) -> None:
+    async def load_extension(name: str) -> None:
+        if name == failed:
+            raise RuntimeError(name)
 
-        bot = main_module.bot
-        with patch.object(bot, "_sync_commands", new_callable=AsyncMock) as mock_sync:
-            await bot.setup_hook()
+    with (
+        patch.object(Path, "glob", return_value=[Path("cogs/activity.py")]),
+        patch.object(bot, "load_extension", side_effect=load_extension) as load,
+        pytest.raises(RuntimeError, match=failed),
+    ):
+        await main.load_cogs(bot)
+    assert load.await_args == call(failed)
 
-        mock_sync.assert_awaited_once()
 
-    @pytest.mark.asyncio
-    async def test_global_sync_when_no_guild_id(self):
-        """Без guild_id — один глобальный синк, без copy_global_to/очистки."""
-        import main as main_module
+async def test_global_sync_when_no_guild_id(bot: main.MyBot) -> None:
+    with (
+        patch.object(bot.tree, "sync", return_value=[]) as sync,
+        patch.object(bot.tree, "copy_global_to") as copy,
+        patch.object(bot.tree, "clear_commands") as clear,
+    ):
+        await bot.setup_hook()
+    sync.assert_awaited_once_with()
+    copy.assert_not_called()
+    clear.assert_not_called()
 
-        bot = main_module.bot
-        fake_settings = MagicMock()
-        fake_settings.guild_id = None
-        with (
-            patch.object(bot.tree, "sync", new=AsyncMock(return_value=[MagicMock(name="c")])),
-            patch.object(bot.tree, "copy_global_to") as mock_copy,
-            patch("main.get_settings", return_value=fake_settings),
-        ):
-            await bot._sync_commands()
 
-            bot.tree.sync.assert_awaited_once_with()
-            mock_copy.assert_not_called()
+async def test_guild_scoped_sync_when_guild_id_set(bot: main.MyBot) -> None:
+    bot.settings.guild_id = 123456789
+    guild = discord.Object(id=bot.settings.guild_id)
+    with (
+        patch.object(bot.tree, "sync", return_value=[]) as sync,
+        patch.object(bot.tree, "copy_global_to") as copy,
+        patch.object(bot.tree, "clear_commands") as clear,
+    ):
+        await bot.setup_hook()
+    copy.assert_called_once_with(guild=guild)
+    clear.assert_called_once_with(guild=None)
+    assert sync.await_args_list == [call(guild=guild), call()]
 
-    @pytest.mark.asyncio
-    async def test_guild_scoped_sync_when_guild_id_set(self):
-        """С guild_id команды копируются в гильдию, глобальные дубликаты сносятся."""
-        import main as main_module
 
-        bot = main_module.bot
-        fake_settings = MagicMock()
-        fake_settings.guild_id = 123456789
-        with (
-            patch.object(bot.tree, "sync", new=AsyncMock(return_value=[MagicMock(name="c")])),
-            patch.object(bot.tree, "copy_global_to") as mock_copy,
-            patch.object(bot.tree, "clear_commands") as mock_clear,
-            patch("main.get_settings", return_value=fake_settings),
-        ):
-            await bot._sync_commands()
+async def test_sync_handles_error(bot: main.MyBot, caplog: pytest.LogCaptureFixture) -> None:
+    with patch.object(bot.tree, "sync", side_effect=RuntimeError("boom")):
+        await bot.setup_hook()
+    assert "Не удалось синхронизировать команды: boom" in caplog.messages
 
-            mock_copy.assert_called_once()
-            assert mock_copy.call_args.kwargs["guild"].id == 123456789
-            mock_clear.assert_called_once_with(guild=None)
-            assert bot.tree.sync.await_count == 2
 
-    @pytest.mark.asyncio
-    async def test_sync_handles_error(self):
-        """Ошибка синка логируется, но не пробрасывается наружу."""
-        import main as main_module
+@pytest.mark.parametrize("fail_at", [None, "database", "start"])
+async def test_startup_and_shutdown_order(
+    settings: BotSettings, fail_at: str | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    with (
+        patch("main.setup_logging", return_value=LOG_PATH) as logs,
+        patch("main.get_settings", return_value=settings) as config,
+        patch("main.MyBot", autospec=True) as create_bot,
+        patch("main._install_shutdown_handlers", return_value=[]),
+        patch("main.initialize_database") as database,
+        patch("main.prune_expired_cache") as prune,
+        patch("main.load_cogs") as load,
+        patch("main._shutdown_resources") as shutdown,
+    ):
+        client = create_bot.return_value
+        client.is_closed.return_value = False
+        events = MagicMock()
+        events.attach_mock(database, "database")
+        events.attach_mock(prune, "prune")
+        events.attach_mock(load, "load")
+        events.attach_mock(client.start, "start")
+        events.attach_mock(client.close, "close")
+        events.attach_mock(shutdown, "shutdown")
 
-        bot = main_module.bot
-        fake_settings = MagicMock()
-        fake_settings.guild_id = None
-        with (
-            patch.object(bot.tree, "sync", new=AsyncMock(side_effect=Exception("boom"))),
-            patch("main.get_settings", return_value=fake_settings),
-            patch("main.logger") as mock_logger,
-        ):
-            await bot._sync_commands()
+        if fail_at:
+            getattr(events, fail_at).side_effect = RuntimeError("Test error")
+            with pytest.raises(RuntimeError, match="Test error"):
+                await main.main()
+            assert "Не удалось запустить бота" in caplog.messages
+        else:
+            await main.main()
 
-            mock_logger.error.assert_called_once()
-            assert "Не удалось синхронизировать" in mock_logger.error.call_args[0][0]
-
-    @pytest.mark.asyncio
-    async def test_error_handling_in_main(self):
-        """Тест обработки ошибок в функции main."""
-        # Патчим переменные окружения
-        with patch.dict(os.environ, {"BOT_TOKEN": "test_token", "STRATZ_API_KEY": "test_key"}):
-            with patch("pathlib.Path.exists", return_value=False):
-                # Создаем мок бота с ошибкой
-                mock_bot = MagicMock()
-                mock_bot.start = AsyncMock(side_effect=Exception("Test error"))
-
-                # Патчим зависимости
-                with (
-                    patch("main.setup_logging"),
-                    patch("main.initialize_database", AsyncMock()),
-                    patch("main.prune_expired_cache", AsyncMock()),
-                    patch("main.close_database", AsyncMock()),
-                    patch("main.load_cogs", AsyncMock()),
-                    patch("main.bot", mock_bot),
-                    patch("main.logger") as mock_logger,
-                ):
-                    # Импортируем и вызываем функцию
-                    import main as main_module
-
-                    with pytest.raises(Exception, match="Test error"):
-                        await main_module.main()
-
-                    # Проверяем, что ошибка была залогирована
-                    mock_logger.exception.assert_called_once_with("Не удалось запустить бота")
+    logs.assert_called_once()
+    config.assert_called_once()
+    create_bot.assert_called_once_with(settings, LOG_PATH)
+    opened = fail_at != "database"
+    expected = [call.database()]
+    if opened:
+        expected.extend([call.prune(), call.load(client), call.start(settings.bot_token)])
+    expected.extend([call.close(), call.shutdown(opened)])
+    assert events.mock_calls == expected
 
 
 class TestGracefulShutdown:
     """Ограниченное по времени завершение процесса и ресурсов."""
 
-    @pytest.mark.asyncio
     async def test_cleanup_step_times_out_without_raising(self) -> None:
-        import main as main_module
-
         blocker = asyncio.Event()
 
         async def never_finishes() -> None:
             await blocker.wait()
 
         with patch("main.logger") as mock_logger:
-            result = await main_module._run_cleanup_step("test", never_finishes, 0.01)
+            result = await main._run_cleanup_step("test", never_finishes, 0.01)
 
         assert result is False
         mock_logger.error.assert_called_once_with(
@@ -246,15 +199,12 @@ class TestGracefulShutdown:
             "test",
         )
 
-    @pytest.mark.asyncio
     async def test_cleanup_step_logs_exception_and_continues(self) -> None:
-        import main as main_module
-
         async def fails() -> None:
             raise RuntimeError("boom")
 
         with patch("main.logger") as mock_logger:
-            result = await main_module._run_cleanup_step("test", fails, 1.0)
+            result = await main._run_cleanup_step("test", fails, 1.0)
 
         assert result is False
         mock_logger.exception.assert_called_once_with(
@@ -262,10 +212,7 @@ class TestGracefulShutdown:
             "test",
         )
 
-    @pytest.mark.asyncio
     async def test_database_closes_even_when_network_cleanup_times_out(self) -> None:
-        import main as main_module
-
         blocker = asyncio.Event()
 
         async def never_finishes() -> None:
@@ -287,7 +234,7 @@ class TestGracefulShutdown:
             patch("main.close_database", close_database),
             patch("main.RESOURCE_CLOSE_TIMEOUT_SECONDS", 0.01),
         ):
-            await main_module._shutdown_resources(database_initialized=True)
+            await main._shutdown_resources(database_initialized=True)
 
         close_dota.assert_awaited_once()
         close_cs.assert_awaited_once()
@@ -297,17 +244,15 @@ class TestGracefulShutdown:
         close_database.assert_awaited_once()
 
     def test_signal_handler_requests_task_cancellation(self) -> None:
-        import main as main_module
-
         task = MagicMock(spec=asyncio.Task)
         task.done.return_value = False
         task.cancelling.return_value = 0
         loop = MagicMock()
 
         with patch("main.asyncio.get_running_loop", return_value=loop):
-            installed = main_module._install_shutdown_handlers(task)
+            installed = main._install_shutdown_handlers(task)
 
-        assert installed == [main_module.signal.SIGINT, main_module.signal.SIGTERM]
+        assert installed == [main.signal.SIGINT, main.signal.SIGTERM]
         first_call = loop.add_signal_handler.call_args_list[0]
         callback = first_call.args[1]
         callback(*first_call.args[2:])

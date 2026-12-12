@@ -1,4 +1,4 @@
-"""Рендер красивых PNG-карточек последнего матча CS2 и Dota 2 (Pillow)."""
+"""PNG-карточки последних матчей CS2 и Dota 2."""
 
 from .images import close_session, fetch_image_bytes, item_image_url, load_map_image
 from .render import render_cs_card, render_dota_card

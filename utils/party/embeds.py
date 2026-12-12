@@ -1,10 +1,4 @@
-"""Builder CV2-контейнера для модуля сбора пати.
-
-Чистая функция — никакого I/O, чтобы её можно было тестировать и просто
-вызывать из кога при каждом обновлении состояния. Один и тот же контейнер
-вешается в публичном сообщении и в DM каждому участнику (в DM к нему ещё
-добавляется ряд кнопок) — так что обновления видны везде синхронно.
-"""
+"""Общая карточка сбора для канала и личных приглашений."""
 
 from __future__ import annotations
 
@@ -20,7 +14,7 @@ MemberResolver = Callable[[int], discord.Member | discord.User | None]
 
 
 def _format_user(user_id: int, resolver: MemberResolver) -> str:
-    """Возвращает упоминание участника или fallback с raw-id, если resolver не нашёл."""
+    """Формирует упоминание участника, при отсутствии в кэше использует его ID."""
     member = resolver(user_id)
     if member is None:
         return f"<@{user_id}>"
@@ -33,7 +27,7 @@ def _format_section(
     resolver: MemberResolver,
     initiator_emoji: str,
 ) -> str:
-    """Форматирует список юзеров: у инициатора — корона, у остальных просто упоминание."""
+    """Выделяет инициатора среди участников списка."""
     if not user_ids:
         return "_никого_"
     lines: list[str] = []
@@ -53,7 +47,7 @@ def _section_block(
     resolver: MemberResolver,
     initiator_emoji: str,
 ) -> str:
-    """Один текстовый блок секции: жирный заголовок + список участников."""
+    """Объединяет заголовок и список участников в один текстовый блок."""
     return f"**{title}**\n{_format_section(user_ids, party, resolver, initiator_emoji)}"
 
 
@@ -62,7 +56,7 @@ def _collecting_blocks(
     resolver: MemberResolver,
     initiator_emoji: str,
 ) -> list[str]:
-    """Блоки фазы сбора: готовы / начинка / отказались."""
+    """Группирует ответы по основному составу, резерву и отказам."""
     blocks = [
         _section_block(
             f"✅ Готовы ({len(party.ready)}/{party.count})",
@@ -96,7 +90,7 @@ def _ready_check_blocks(
     resolver: MemberResolver,
     initiator_emoji: str,
 ) -> list[str]:
-    """Блоки фазы чека: подтвердили / ждём / резерв / слетели / отказались."""
+    """Группирует участников по результатам проверки готовности."""
     blocks = [
         _section_block(
             f"✅ Подтвердили ({len(party.confirmed)}/{party.count})",
@@ -155,20 +149,19 @@ def build_party_container(
     finalized: bool = False,
     jump_url: str | None = None,
 ) -> discord.ui.Container:
-    """Универсальный CV2-контейнер для публичного сообщения и DM.
+    """Собирает карточку для публичного сообщения или личного приглашения.
 
     Args:
         party: Текущее состояние пати.
-        role_name: Имя роли plain text — заголовок не парсит mention.
-        initiator: Инициатор (для аватара-заголовка и подписи).
-        member_resolver: ``user_id -> Member | User | None`` для упоминаний.
+        role_name: Название роли для заголовка без упоминания.
+        initiator: Инициатор сбора для подписи и аватара.
+        member_resolver: Поиск участника по ID для упоминаний.
         initiator_emoji: Эмодзи рядом с инициатором (по умолчанию корона).
         finalized: Если True — нейтральный акцент и пометка «Сбор закрыт».
-        jump_url: Ссылка на публичное сообщение пати; делает заголовок кликабельным
-            (нужно прежде всего в DM, чтобы можно было прыгнуть в общий канал).
+        jump_url: Ссылка из заголовка приглашения на публичное сообщение.
 
     Returns:
-        ``Container`` без кнопок. В DM к нему ещё добавляется ряд управления.
+        Контейнер без кнопок. Кнопки приглашения добавляются отдельно.
     """
     in_check = party.phase is PartyPhase.READY_CHECK and not finalized
 

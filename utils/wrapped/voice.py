@@ -1,9 +1,4 @@
-"""Логика определения «реальной» голосовой активности.
-
-Точное «говорит/молчит» через voice receive по gateway в discord.py недоступно,
-поэтому опираемся на voice-state: AFK-канал, заглушка на приём (deaf) и одиночество
-в канале. Чистая функция вынесена отдельно от кога ради тестируемости.
-"""
+"""Правила учёта времени по состоянию участника в голосовом канале."""
 
 import discord
 
@@ -40,7 +35,7 @@ def is_active_voice_state(
         return False
     if afk_channel_id is not None and channel_id == afk_channel_id:
         return False
-    # Деаф = человек не слушает = реально афк.
+    # При отключённом звуке участник не слышит собеседников даже с открытым микрофоном.
     if self_deaf or deaf:
         return False
     if not count_while_muted and (self_mute or mute):
@@ -63,10 +58,7 @@ def member_is_active(
     count_while_muted: bool,
     min_humans: int,
 ) -> bool:
-    """Обёртка над :func:`is_active_voice_state` для discord.Member.
-
-    Берёт AFK-канал из гильдии и считает живых участников канала самостоятельно.
-    """
+    """Проверяет голосовую активность с учётом AFK-канала и числа людей в войсе."""
     voice = member.voice
     if voice is None or voice.channel is None:
         return False

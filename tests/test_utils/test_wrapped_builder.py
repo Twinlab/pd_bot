@@ -5,12 +5,11 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from utils.activity_data_manager import ActivityDataManager
 from utils.time_utils import MOSCOW_TZ
 from utils.top_reactions_data_manager import (
     AuthorLeaderboardEntry, LeaderboardEntry, TopReactionsDataManager,
 )
-from utils.user_stats_data_manager import UserStatsDataManager, UserTotals
+from utils.user_stats_data_manager import UserTotals
 from utils.wrapped.builder import build_server_wrapped
 from utils.wrapped_data_manager import MonthlySnapshot
 
@@ -29,8 +28,7 @@ async def _build(current, previous=EMPTY, *, month=8, year=2026,
         patch("utils.wrapped.monthly.moscow_today", return_value=today),
     ):
         result = await build_server_wrapped(
-            scope="monthly", year=year, month=month, stats_mgr=UserStatsDataManager(),
-            activity_mgr=ActivityDataManager(), reactions_mgr=reactions, top_limit=5,
+            scope="monthly", year=year, month=month, reactions_mgr=reactions, top_limit=5,
             data_since=since, allowed_channel_ids={10}, guild_id=100,
             excluded_message_ids={999}, excluded_user_ids={888},
         )

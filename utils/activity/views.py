@@ -1,9 +1,4 @@
-"""Модуль, содержащий классы View для интерактивного отображения статистики активности.
-
-Предоставляет интерактивные представления (View) для отображения статистики
-игровой активности пользователей с возможностью переключения между режимами
-отображения и пагинацией.
-"""
+"""Постраничный отчёт об игровой активности в Discord."""
 
 import logging
 from collections import defaultdict
@@ -16,18 +11,13 @@ from .helpers import format_time_short
 
 logger = logging.getLogger("bot.utils.activity")
 
-# Жёсткий лимит Discord на длину одного сообщения
 DISCORD_MESSAGE_MAX_LENGTH = 2000
-# Запас на изменения номера страницы в footer и прочую страховку
+# При перелистывании меняется длина подписи с номером страницы.
 _PAGE_SIZE_SAFETY_MARGIN = 50
 
 
 class ActivityView(ui.View):
-    """Интерактивное представление (View) для отображения статистики игровой активности.
-
-    Позволяет переключаться между режимами "по пользователям" и "по играм",
-    а также листать страницы с помощью кнопок.
-    """
+    """Переключает страницы отчёта и группировку по игрокам или играм."""
 
     def __init__(
         self,
@@ -46,101 +36,69 @@ class ActivityView(ui.View):
             report_type: Тип отчета ("daily" для автоматического, "command" для ручного).
             date_str: Строка с датой для добавления к заголовку (например, " (01.05.2025)").
         """
-        # Получаем настройки
         from config.settings import get_settings
 
         settings = get_settings()
 
-        super().__init__(timeout=settings.activity.view_timeout)  # Таймаут из настроек
+        super().__init__(timeout=settings.activity.view_timeout)
         self.bot = bot
-        self.data = data  # Все данные о активности (дневные или месячные)
+        self.data = data
         self.ctx = ctx
-        self.report_type = report_type  # "daily" или "command"
-        self.date_str = date_str  # Строка с датой для заголовка
+        self.report_type = report_type
+        self.date_str = date_str
         self.current_page = 0
-        self.view_mode = "users"  # "users" или "games"
-        self.max_items_per_page = (
-            20  # Количество пользователей на одной странице (ограничено для Discord)
-        )
-        self.message: discord.Message | None = None  # Для редактирования при таймауте
+        self.view_mode = "users"
+        self.max_items_per_page = 20
+        self.message: discord.Message | None = None
 
-        # Подготавливаем данные для отображения
         self.prepare_data()
-
-        # Сразу устанавливаем правильную надпись на кнопке переключения режима
-        # и отключаем кнопки навигации, если страниц мало
         self._update_buttons()
 
     def _get_guild(self) -> discord.Guild | None:
-        """Получает объект гильдии (сервера).
-
-        Сначала пытается получить гильдию из контекста команды. Для автоматических
-        отчётов берёт единственную гильдию из кеша бота.
-
-        Returns:
-            Объект discord.Guild или None, если гильдию определить не удалось.
-        """
+        """Для автоматических отчётов без контекста команды берёт сервер из кэша."""
         if self.ctx and self.ctx.guild:
             return self.ctx.guild
         return self.bot.guilds[0] if self.bot.guilds else None
 
     def prepare_data(self) -> None:
-        """Подготавливает и сортирует данные для отображения.
-
-        Режимы: "по пользователям" и "по играм".
-        Фильтрует игры с нулевым временем. Предрассчитывает строки и упаковывает их
-        в страницы с учётом лимита Discord на длину сообщения (2000 символов).
-        """
-        # Отображение по пользователям
-        # Фильтруем пользователей и игры с нулевым временем
+        """Готовит страницы обоих режимов с учётом лимита Discord на длину сообщения."""
         self.users_data: dict[int, dict[str, int]] = {}
         for user_id, activities in self.data.items():
             filtered_activities = {game: time for game, time in activities.items() if time > 0}
             if filtered_activities:
                 self.users_data[user_id] = filtered_activities
 
-        # Создаем список ID пользователей, отсортированный по имени
         guild = self._get_guild()
         if not guild:
-            # Если гильдию получить не удалось, сортируем просто по ID
             self.user_ids = sorted(self.users_data.keys())
         else:
 
             def get_username(user_id: int) -> str:
                 member = guild.get_member(user_id)
-                # Используем имя пользователя или ID, если участник не найден
                 if member and hasattr(member, "name") and member.name:
                     return str(member.name.lower())
                 return f"user_{user_id}"
 
-            # Сортируем пользователей по алфавиту
             self.user_ids = sorted(self.users_data.keys(), key=get_username)
 
-        # Отображение по играм
         self.games_data: dict[str, dict[int, int]] = defaultdict(dict)
         for user_id, activities in self.users_data.items():
             for game, time in activities.items():
-                # Дополнительная проверка > 0 не нужна, т.к. users_data уже отфильтрован
                 self.games_data[game][user_id] = time
 
-        # Создаем список игр, отсортированный по популярности (кол-во игроков, затем общее время)
         self.games_list = sorted(
             self.games_data.keys(),
             key=lambda g: (len(self.games_data[g]), sum(self.games_data[g].values())),
             reverse=True,
         )
 
-        # Предрассчитываем готовые строки для каждого пользователя и каждой игры,
-        # а также общую сводку — это всё не зависит от текущей страницы.
+        # Строки и сводка не зависят от страницы, их можно рассчитать один раз.
         self._user_lines: dict[int, str] = self._build_user_lines(guild)
         self._game_lines: dict[str, str] = self._build_game_lines()
         self._summary_cache: str = self._get_summary()
 
-        # Упаковываем строки в страницы так, чтобы каждая страница укладывалась в лимит Discord.
         self._user_pages: list[list[int]] = self._pack_pages_for_mode("users")
         self._game_pages: list[list[str]] = self._pack_pages_for_mode("games")
-
-        # Считаем общее количество страниц для текущего режима
         self._recalculate_max_pages()
 
     def _build_user_lines(self, guild: discord.Guild | None) -> dict[int, str]:
@@ -179,34 +137,19 @@ class ActivityView(ui.View):
         return lines
 
     def _calc_page_budget(self, section_header: str) -> int:
-        """Вычисляет, сколько символов можно потратить на тело страницы.
-
-        Учитывает фиксированные части итогового сообщения: общий заголовок отчёта,
-        заголовок раздела ("По пользователям"/"По играм"), сводку и футер с номером
-        страницы. Оставляет дополнительный запас на безопасность.
-        """
+        """Вычисляет доступную длину списка без заголовков, сводки и номера страницы."""
         report_title = "Ежедневный отчет" if self.report_type == "daily" else "Статистика"
         header = f"# 📊 {report_title} игровой активности{self.date_str}\n\n"
-        # В get_current_content между content и summary вставляется "\n",
-        # а перед footer ещё один (см. f"\n*Страница ..."). Заложим оба.
-        # Резерв под номер страницы — оцениваем как 3-значный с запасом.
+        # В расчёт входят два переноса строки из get_current_content и трёхзначные номера страниц.
         footer_reserve = len("\n*Страница 999/999*")
         fixed_overhead = (
             len(header) + len(section_header) + 1 + len(self._summary_cache) + footer_reserve
         )
         budget = DISCORD_MESSAGE_MAX_LENGTH - fixed_overhead - _PAGE_SIZE_SAFETY_MARGIN
-        # На случай совсем экзотических данных не даём бюджету уйти в ноль/минус
         return max(budget, 200)
 
     def _pack_pages_for_mode(self, mode: str) -> list[list]:
-        """Распределяет элементы по страницам с учётом длины строк и лимита Discord.
-
-        Args:
-            mode: "users" или "games".
-
-        Returns:
-            Список страниц, где каждая страница — список user_id или названий игр.
-        """
+        """Разбивает список ID игроков или названий игр на страницы по числу и длине строк."""
         if mode == "users":
             section_header = "## 👤 По пользователям\n"
             items: list = list(self.user_ids)
@@ -233,8 +176,7 @@ class ActivityView(ui.View):
             current_page.append(item)
             current_size += line_len
             if line_len > budget:
-                # Одиночная строка длиннее бюджета — на этой странице больше ничего не уместится,
-                # отчёт всё ещё может превысить лимит Discord. Просто предупреждаем в лог.
+                # Одиночную запись нельзя разделить между страницами.
                 logger.warning(
                     "ActivityView: одиночная запись (%s) длиной %d превышает бюджет страницы %d",
                     item,
@@ -245,7 +187,7 @@ class ActivityView(ui.View):
         if current_page:
             pages.append(current_page)
         if not pages:
-            # Гарантируем минимум одну (возможно пустую) страницу для корректного отображения
+            # Пустому отчёту нужна страница для отображения заголовка и сводки.
             pages.append([])
         return pages
 
@@ -253,7 +195,6 @@ class ActivityView(ui.View):
         """Пересчитывает максимальное количество страниц в зависимости от режима."""
         pages = self._user_pages if self.view_mode == "users" else self._game_pages
         self.max_pages = max(1, len(pages))
-        # Сбрасываем на первую страницу при смене режима или если текущая страница стала невалидной
         if self.current_page >= self.max_pages:
             self.current_page = 0
 
@@ -262,30 +203,24 @@ class ActivityView(ui.View):
         for item in self.children:
             if not isinstance(item, ui.Button):
                 continue
-            # Кнопка переключения режима
             if item.custom_id == "toggle_mode_button":
                 item.label = "По играм" if self.view_mode == "users" else "По пользователям"
-            # Кнопки навигации
             elif item.custom_id == "prev_button":
                 item.disabled = self.current_page == 0
             elif item.custom_id == "next_button":
                 item.disabled = self.current_page >= self.max_pages - 1
 
     def get_current_content(self) -> str:
-        """Формирует текстовое содержимое для текущей страницы и режима отображения.
-
-        Returns:
-            Строка с отформатированным отчетом для отправки в Discord.
-        """
+        """Формирует текст текущей страницы для отправки в Discord."""
         report_title = "Ежедневный отчет" if self.report_type == "daily" else "Статистика"
         header = f"# 📊 {report_title} игровой активности{self.date_str}\n\n"
 
         if self.view_mode == "users":
             content = self._get_users_content()
-        else:  # view_mode == "games"
+        else:
             content = self._get_games_content()
 
-        # Используем закешированную сводку: ровно её мы учитывали при расчёте бюджета страницы.
+        # При расчёте длины страницы учитывалась именно эта сводка.
         summary = getattr(self, "_summary_cache", None) or self._get_summary()
         footer = f"\n*Страница {self.current_page + 1}/{self.max_pages}*"
         return header + content + "\n" + summary + footer
@@ -319,34 +254,25 @@ class ActivityView(ui.View):
         return content
 
     def _get_summary(self) -> str:
-        """Формирует строку с общей статистикой (всего игроков, игр, времени, топ игра).
-
-        Returns:
-            Строка с общей статистикой.
-        """
+        """Собирает общую статистику и определяет самую популярную игру."""
         total_users = len(self.users_data)
-        total_games = len(
-            self.games_data
-        )  # Используем games_data, т.к. там только игры с >0 временем
+        total_games = len(self.games_data)
 
         most_popular_game: str | None = None
         max_players = 0
-        # Находим самую популярную игру по количеству игроков
         for game, players in self.games_data.items():
             if len(players) > max_players:
                 max_players = len(players)
                 most_popular_game = game
 
-        # Считаем общее время
         total_time = sum(
             sum(user_activities.values()) for user_activities in self.users_data.values()
         )
 
-        # Формируем строку
         summary = "## 📊 Общая статистика\n"
         summary += f"Всего игроков: {total_users} | "
         summary += f"Уникальных игр: {total_games} | "
-        summary += f"Общее время: {format_time_short(total_time)}"  # Используем краткий формат
+        summary += f"Общее время: {format_time_short(total_time)}"
         if most_popular_game:
             players_str = (
                 f"{max_players} {'игрока' if 2 <= max_players <= 4 else 'игроков'}"
@@ -356,8 +282,6 @@ class ActivityView(ui.View):
             summary += f"\nСамая популярная игра: **{most_popular_game}** ({players_str})"
         return summary
 
-    # --- Кнопки ---
-
     @ui.button(label="⬅️ Назад", style=ButtonStyle.gray, custom_id="prev_button")
     async def previous_button(self, interaction: Interaction, button: ui.Button) -> None:
         """Переключает на предыдущую страницу."""
@@ -366,16 +290,15 @@ class ActivityView(ui.View):
             self._update_buttons()
             await interaction.response.edit_message(content=self.get_current_content(), view=self)
         else:
-            # Если уже на первой странице, ничего не делаем (кнопка должна быть disabled)
             await interaction.response.defer()
 
     @ui.button(label="По играм", style=ButtonStyle.blurple, custom_id="toggle_mode_button")
     async def toggle_mode(self, interaction: Interaction, button: ui.Button) -> None:
         """Переключает режим отображения (пользователи/игры)."""
         self.view_mode = "games" if self.view_mode == "users" else "users"
-        self.current_page = 0  # Сбрасываем на первую страницу
-        self._recalculate_max_pages()  # Пересчитываем кол-во страниц для нового режима
-        self._update_buttons()  # Обновляем текст кнопки и состояние кнопок навигации
+        self.current_page = 0
+        self._recalculate_max_pages()
+        self._update_buttons()
         await interaction.response.edit_message(content=self.get_current_content(), view=self)
 
     @ui.button(label="Вперед ➡️", style=ButtonStyle.gray, custom_id="next_button")
@@ -386,7 +309,6 @@ class ActivityView(ui.View):
             self._update_buttons()
             await interaction.response.edit_message(content=self.get_current_content(), view=self)
         else:
-            # Если уже на последней странице, ничего не делаем (кнопка должна быть disabled)
             await interaction.response.defer()
 
     async def on_timeout(self) -> None:
@@ -396,8 +318,7 @@ class ActivityView(ui.View):
                 item.disabled = True
         if self.message:
             try:
-                # Пытаемся отредактировать исходное сообщение, чтобы показать неактивные кнопки
                 await self.message.edit(view=self)
             except discord.HTTPException:
-                # Игнорируем ошибки, если сообщение было удалено или недоступно
+                # Исходное сообщение могли удалить до истечения таймаута.
                 pass

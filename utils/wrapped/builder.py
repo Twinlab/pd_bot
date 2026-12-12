@@ -1,18 +1,10 @@
-"""Сбор данных для wrapped-сводок.
-
-Объединяет три источника: статистику сообщений/голоса
-(:class:`~utils.user_stats_data_manager.UserStatsDataManager`), игровую активность
-(:class:`~utils.activity_data_manager.ActivityDataManager`) и лидерборд реакций
-(:class:`~utils.top_reactions_data_manager.TopReactionsDataManager`). На выходе —
-структуры, которые рендер превращает в картинку.
-"""
+"""Серверные и личные итоги по сообщениям, голосу, играм и реакциям."""
 
 from dataclasses import dataclass, field
 from typing import Literal
 
-from utils.activity_data_manager import ActivityDataManager
 from utils.top_reactions_data_manager import TopReactionsDataManager
-from utils.user_stats_data_manager import UserStatsDataManager, UserTotals
+from utils.user_stats_data_manager import UserTotals
 
 WrappedScope = Literal["monthly", "yearly"]
 
@@ -102,11 +94,8 @@ async def build_server_wrapped(
     scope: WrappedScope,
     year: int,
     month: int | None,
-    stats_mgr: UserStatsDataManager,
-    activity_mgr: ActivityDataManager,
     reactions_mgr: TopReactionsDataManager,
     top_limit: int,
-    footnote: str | None = None,
     data_since: str | None = None,
     allowed_channel_ids: set[int] | None = None,
     excluded_message_ids: set[int] | None = None,
@@ -139,8 +128,6 @@ async def build_personal_wrapped(
     *,
     user_id: int,
     year: int,
-    stats_mgr: UserStatsDataManager,
-    activity_mgr: ActivityDataManager,
     reactions_mgr: TopReactionsDataManager,
     footnote: str | None = None,
     data_since: str | None = None,

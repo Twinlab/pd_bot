@@ -1,13 +1,4 @@
-"""Ког для отправки логов бота в указанный Discord канал в реальном времени.
-
-Этот модуль отвечает за:
-- Отправку всего содержимого файла логов при запуске бота в специальный канал Discord.
-- Последующее отслеживание новых записей в файле логов (аналогично `tail -f`).
-- Отправку новых записей логов в тот же канал Discord по мере их появления.
-
-Это позволяет администраторам бота отслеживать его состояние и ошибки в реальном времени
-непосредственно в Discord.
-"""
+"""Отправка журнала текущего запуска бота в Discord по мере появления записей."""
 
 import asyncio
 import json
@@ -20,7 +11,7 @@ from discord.ext import commands, tasks
 
 from utils.logging_utils import redact_secrets
 
-logger = logging.getLogger("bot.cogs.logging_cog")  # Иерархическое имя логгера
+logger = logging.getLogger("bot.cogs.logging_cog")
 
 _CODE_BLOCK_PREFIX = "```\n"
 _CODE_BLOCK_SUFFIX = "\n```"
@@ -54,7 +45,6 @@ class LoggingCog(commands.Cog):
         """
         self.bot = bot
 
-        # Получаем ID канала из настроек
         self.log_channel_id = bot.settings.channels.logging
 
         self.log_channel = None
@@ -81,9 +71,7 @@ class LoggingCog(commands.Cog):
 
         Проверяет доступность канала и права бота на отправку сообщений.
         """
-        # Получаем канал
         channel = self.bot.get_channel(self.log_channel_id)
-        # Проверяем, что канал является текстовым
         if isinstance(channel, discord.TextChannel):
             self.log_channel = channel
         else:
@@ -106,7 +94,6 @@ class LoggingCog(commands.Cog):
             )
             return
 
-        # Читаем и отправляем весь лог
         if not os.path.exists(self.log_file_path):
             logger.warning(f"[LogCog] Файл логов '{self.log_file_path}' не найден.")
             return
@@ -132,14 +119,12 @@ class LoggingCog(commands.Cog):
                 f"[LogCog] Весь лог '{self.log_file_path}' отправлен в канал "
                 f"{self.log_channel.name}."
             )
-            # Запускаем задачу tail только при успехе
             if not self._tail_task_started:
                 self.tail_log_file.start()
                 self._tail_task_started = True
                 logger.info("[LogCog] Задача tail_log_file успешно запущена.")
         except Exception as e:
             logger.error(f"[LogCog] Ошибка при отправке лога: {e}", exc_info=True)
-            # Не запускаем tail, если была ошибка с основным логом
 
     async def _send_session_header(self) -> None:
         """Отделяет лог текущего запуска временем и названием окружения."""
@@ -154,7 +139,7 @@ class LoggingCog(commands.Cog):
             f"Время: <t:{started_at}:F> · окружение: `{environment_text}`"
         )
 
-    @tasks.loop(seconds=5)  # Default value, will be changed in __init__
+    @tasks.loop(seconds=5)  # Интервал из настроек применяется в __init__.
     async def tail_log_file(self) -> None:
         """Периодически проверяет файл логов на новые записи и отправляет их в Discord."""
         if self.log_channel is None:
@@ -172,12 +157,12 @@ class LoggingCog(commands.Cog):
                         len(buffer) + len(line) + self.bot.settings.limits.logging_buffer_overhead
                         > self.bot.settings.limits.max_message_length
                     ):
-                        if buffer:  # Отправляем, только если буфер не пуст
+                        if buffer:
                             await self.send_log_message(buffer)
                         buffer = line
                     else:
                         buffer += line
-                if buffer:  # Отправляем остаток, если он есть
+                if buffer:
                     await self.send_log_message(buffer)
             self.last_read_position = new_position
         except Exception as e:
@@ -214,11 +199,9 @@ class LoggingCog(commands.Cog):
             Отформатированная строка лога
         """
         try:
-            # Проверяем, является ли строка JSON
             if log_line.strip().startswith("{") and "}" in log_line:
                 log_data = json.loads(log_line)
 
-                # Форматируем время
                 timestamp_val = log_data.get("timestamp")
                 timestamp_str = ""
                 if timestamp_val:
@@ -226,33 +209,25 @@ class LoggingCog(commands.Cog):
                         dt = datetime.fromisoformat(str(timestamp_val))
                         timestamp_str = f"[{dt.strftime('%H:%M:%S')}] "
                     except (ValueError, TypeError):
-                        # Если не удалось распарсить, но значение есть, отображаем как есть
                         timestamp_str = f"[{timestamp_val}] "
 
-                # Получаем основные поля
                 level = log_data.get("level", "")
-                logger_name = log_data.get("logger", "").split(".")[
-                    -1
-                ]  # Берем только последнюю часть имени логгера
+                logger_name = log_data.get("logger", "").split(".")[-1]
                 message = log_data.get("message", "")
                 module = log_data.get("module", "")
                 function = log_data.get("function", "")
 
-                # Форматируем сообщение
                 prefix = _LEVEL_PREFIX.get(level, "")
                 formatted = f"{prefix}{timestamp_str}{level:<7} {logger_name:<12} - {message}"
 
-                # Добавляем информацию о модуле и функции только если они не дублируют logger_name
                 if module and function and module != logger_name.lower():
                     formatted += f" ({module})"
 
-                # Добавляем контекст, если он есть
                 if "context" in log_data:
                     context = log_data["context"]
                     context_str = ", ".join(f"{k}={v}" for k, v in context.items())
                     formatted += f" [{context_str}]"
 
-                # Добавляем информацию об исключении, если оно есть
                 if "exception" in log_data:
                     exc = log_data["exception"]
                     exc_type = exc.get("type", "")
@@ -261,13 +236,10 @@ class LoggingCog(commands.Cog):
 
                 return formatted
             else:
-                # Если это не JSON, возвращаем строку как есть
                 return log_line
         except json.JSONDecodeError:
-            # Если не удалось распарсить JSON, возвращаем строку как есть
             return log_line
         except Exception as e:
-            # В случае любой другой ошибки, логируем её и возвращаем исходную строку
             logger.error(f"Ошибка при форматировании лога: {e}", exc_info=True)
             return log_line
 

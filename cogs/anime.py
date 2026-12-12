@@ -1,16 +1,4 @@
-"""Ког для автоматической и ручной публикации SFW аниме-изображений.
-
-Изображения берутся с Danbooru. В отличие от безфильтрового safebooru, здесь
-качество отбирается по полю ``score`` поста (см. ``anime.min_score`` в конфиге) —
-это отсекает низкосортный арт, оставляя отобранные работы.
-
-Рейтинг (``g``/``s``/``q``/``e``) задаётся в конфиге и может быть переопределён
-вручную параметром команды ``/post_anime``.
-
-Кеширование:
-- Модуль ведёт кеш опубликованных постов, чтобы не повторяться.
-- Кеш хранится в памяти (deque) и в БД (таблица anime_cache); при старте подгружается из БД.
-"""
+"""Публикация аниме-артов с Danbooru и резервного Safebooru вручную и по расписанию."""
 
 import asyncio
 import json
@@ -722,8 +710,6 @@ class AnimeCog(commands.Cog):
             logger.error(f"Ошибка в post_anime_image: {e}", exc_info=True)
             return False
 
-    # --- Фоновые задачи ---
-
     async def _deliver_scheduled(self, slot: str) -> None:
         async with self._post_lock:
             channel = self.bot.get_channel(self.channel_id)
@@ -831,8 +817,6 @@ class AnimeCog(commands.Cog):
             exc_info=(type(error), error, error.__traceback__),
         )
 
-    # --- Команды ---
-
     @commands.hybrid_command(description="Опубликовать случайное аниме-изображение сейчас")
     @discord.app_commands.describe(
         rating="Рейтинг: g (general), s (sensitive), q (questionable), e (explicit)",
@@ -857,8 +841,7 @@ class AnimeCog(commands.Cog):
             rating: Рейтинг публикации. По умолчанию — из конфига.
             tag: Конкретный тег Danbooru для поиска.
         """
-        # Поиск поста занимает до ~15 c (ретраи Danbooru), а токен слэш-команды живёт 3 c —
-        # без defer ответ упрётся в 404 Unknown interaction. Откладываем сразу.
+        # Поиск арта может занять больше трёх секунд, отведённых на первый ответ Discord.
         await ctx.defer(ephemeral=True)
 
         settings = get_settings()

@@ -1,4 +1,4 @@
-"""Менеджер данных для отслеживания Twitch-стримеров с использованием Tortoise ORM."""
+"""Подписки на Twitch и состояние уведомлений о трансляциях."""
 
 import logging
 import time
@@ -10,12 +10,7 @@ logger = logging.getLogger("bot.utils.twitch_data_manager")
 
 
 class TwitchDataManager:
-    """
-    Управляет данными о Twitch-стримерах с использованием Tortoise ORM.
-
-    Этот класс предоставляет методы для работы с данными о Twitch-стримерах,
-    включая добавление, удаление, получение и обновление информации о стримерах.
-    """
+    """Хранит каналы уведомлений, статусы стримеров и время последней рассылки."""
 
     def __init__(self) -> None:
         """Инициализирует менеджер данных Twitch."""
@@ -24,30 +19,27 @@ class TwitchDataManager:
     async def add_streamer(
         self, guild_id: int, channel_id: int, twitch_username: str, twitch_id: str | None = None
     ) -> bool:
-        """
-        Добавляет стримера для отслеживания или обновляет существующего.
+        """Создаёт или обновляет подписку на стримера.
 
         Args:
-            guild_id: ID сервера Discord
-            channel_id: ID канала для отправки уведомлений
-            twitch_username: Имя пользователя Twitch (без учета регистра)
-            twitch_id: ID пользователя Twitch (опционально, может быть получен позже)
+            guild_id: ID сервера Discord.
+            channel_id: ID канала уведомлений.
+            twitch_username: Логин Twitch без учёта регистра.
+            twitch_id: ID пользователя Twitch, если он уже известен.
 
         Returns:
-            bool: True если добавлено или обновлено успешно, False в случае ошибки
+            True при успешной записи.
         """
         try:
             twitch_username = twitch_username.lower()
 
-            # update_or_create использует уникальные поля для поиска
-            # В модели TwitchStreamer unique_together = (("guild_id", "twitch_username"),)
+            # Смена канала не должна сбрасывать статус трансляции и время уведомления.
             await TwitchStreamer.update_or_create(
                 guild_id=guild_id,
                 twitch_username=twitch_username,
                 defaults={
                     "channel_id": channel_id,
                     "twitch_id": twitch_id,
-                    # is_live и last_notification_time не обновляем при добавлении/обновлении канала
                 },
             )
             logger.info(f"Добавлен/обновлен стример {twitch_username} для сервера {guild_id}")
@@ -57,16 +49,7 @@ class TwitchDataManager:
             return False
 
     async def remove_streamer(self, guild_id: int, twitch_username: str) -> bool:
-        """
-        Удаляет стримера из отслеживаемых для конкретного сервера.
-
-        Args:
-            guild_id: ID сервера Discord
-            twitch_username: Имя пользователя Twitch (без учета регистра)
-
-        Returns:
-            bool: True если удалено, False если не найдено или произошла ошибка
-        """
+        """Снимает подписку. Возвращает False при её отсутствии или ошибке."""
         try:
             twitch_username = twitch_username.lower()
             deleted_count = await TwitchStreamer.filter(
@@ -84,18 +67,9 @@ class TwitchDataManager:
             return False
 
     async def get_streamers(self, guild_id: int) -> list[dict]:
-        """
-        Получает список всех отслеживаемых стримеров для конкретного сервера.
-
-        Args:
-            guild_id: ID сервера Discord
-
-        Returns:
-            list[dict]: Список словарей с информацией о стримерах.
-        """
+        """Возвращает подписки сервера вместе с последними статусами трансляций."""
         streamers = []
         try:
-            # Получаем объекты моделей
             streamer_objs = await TwitchStreamer.filter(guild_id=guild_id)
             for obj in streamer_objs:
                 streamers.append(
@@ -123,17 +97,10 @@ class TwitchDataManager:
         is_live: bool,
         stream_id: str | None = None,
     ) -> bool:
-        """
-        Обновляет статус стримера (онлайн/оффлайн) и ID стрима.
-
-        Args:
-            twitch_username: Имя пользователя Twitch (без учета регистра)
-            guild_id: ID единственного сервера Discord.
-            is_live: True если стример онлайн, False если оффлайн
-            stream_id: ID текущего стрима (используется только если is_live=True)
+        """Обновляет статус стримера, сохраняя ID последней трансляции при уходе в офлайн.
 
         Returns:
-            bool: True если обновлено успешно, False в случае ошибки
+            True, если запрос выполнился без ошибок.
         """
         try:
             twitch_username = twitch_username.lower()
@@ -160,16 +127,10 @@ class TwitchDataManager:
     async def update_notification_time(
         self, twitch_username: str, guild_id: int, stream_id: str | None = None
     ) -> bool:
-        """
-        Обновляет время последнего уведомления о стриме и ID стрима для конкретного сервера.
-
-        Args:
-            twitch_username: Имя пользователя Twitch (без учета регистра)
-            guild_id: ID сервера Discord
-            stream_id: ID текущего стрима (если не указан, обновляется только время)
+        """Записывает время уведомления и ID трансляции, если он передан.
 
         Returns:
-            bool: True если обновлено успешно, False в случае ошибки
+            True, если запрос выполнился без ошибок.
         """
         try:
             twitch_username = twitch_username.lower()
@@ -199,17 +160,7 @@ class TwitchDataManager:
             return False
 
     async def update_twitch_id(self, twitch_username: str, guild_id: int, twitch_id: str) -> bool:
-        """
-        Обновляет Twitch ID для стримера.
-
-        Args:
-            twitch_username: Имя пользователя Twitch (без учета регистра)
-            guild_id: ID единственного сервера Discord.
-            twitch_id: ID пользователя Twitch
-
-        Returns:
-            bool: True если обновлено успешно, False в случае ошибки
-        """
+        """Сохраняет ID пользователя Twitch. Возвращает False при ошибке."""
         try:
             twitch_username = twitch_username.lower()
             await TwitchStreamer.filter(

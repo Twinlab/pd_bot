@@ -1,9 +1,4 @@
-"""Discord Components V2 музыкального плеера.
-
-Now-playing, поиск и очередь собраны на ``LayoutView``. Кнопки и Select-меню
-используют ``custom_id`` с префиксом ``music:``, чтобы их было легко
-идентифицировать в логах и при необходимости сделать persistent view.
-"""
+"""Панель плеера, поиск треков и очередь на Discord Components V2."""
 
 from __future__ import annotations
 
@@ -132,11 +127,6 @@ async def finish_now_playing(
                 pass
 
 
-# ---------------------------------------------------------------------------
-# Search selection
-# ---------------------------------------------------------------------------
-
-
 class SearchSelect(discord.ui.Select):
     """Выпадающий список треков, найденных по запросу ``/play <текст>``."""
 
@@ -145,7 +135,7 @@ class SearchSelect(discord.ui.Select):
         tracks: list[wavelink.Playable],
         requester_id: int,
     ) -> None:
-        """Готовит SelectOption-ы из списка результатов wavelink-поиска."""
+        """Заполняет список первыми 25 результатами поиска."""
         self._tracks = tracks
         self._requester_id = requester_id
 
@@ -168,7 +158,7 @@ class SearchSelect(discord.ui.Select):
         )
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        """Делегирует выбор владельцу-view, чтобы тот добавил трек в очередь."""
+        """Передаёт выбранный трек обработчику меню только для автора запроса."""
         if interaction.user.id != self._requester_id:
             await interaction.response.send_message(
                 "Только пользователь, начавший поиск, может выбрать трек.", ephemeral=True
@@ -179,17 +169,8 @@ class SearchSelect(discord.ui.Select):
             await handle_selection(interaction, self._tracks[int(self.values[0])])
 
 
-# ---------------------------------------------------------------------------
-# Components V2
-# ---------------------------------------------------------------------------
-
-
 def build_now_playing_container(player: MusicPlayer) -> discord.ui.Container:
-    """Собирает CV2-контейнер "Сейчас играет" (без кнопок управления).
-
-    Используется и интерактивным :class:`NowPlayingView`, и статичной карточкой
-    для ``/nowplaying``. Если трека нет — возвращает контейнер с подсказкой.
-    """
+    """Собирает карточку текущего трека без кнопок или подсказку для пустого плеера."""
     track = player.current
     container: discord.ui.Container = discord.ui.Container(accent_colour=colors.NEUTRAL)
     if track is None:
@@ -230,7 +211,7 @@ def build_now_playing_container(player: MusicPlayer) -> discord.ui.Container:
 
 
 def now_playing_static_view(player: MusicPlayer) -> discord.ui.LayoutView:
-    """Неинтерактивный снимок "Сейчас играет" для ответа на ``/nowplaying``."""
+    """Возвращает снимок панели плеера без элементов управления."""
     view: discord.ui.LayoutView = discord.ui.LayoutView(timeout=None)
     view.add_item(build_now_playing_container(player))
     return view
@@ -296,14 +277,10 @@ class _NowPlayingSecondaryRow(discord.ui.ActionRow["NowPlayingView"]):
 
 
 class NowPlayingView(_MusicView):
-    """Интерактивная карточка текущего трека с кнопками управления.
-
-    Контент и кнопки обновляются в одной основной панели через
-    :func:`refresh_now_playing`; команды и кнопки используют общий lock.
-    """
+    """Панель плеера с общей блокировкой для обновлений из команд и кнопок."""
 
     def __init__(self, player: MusicPlayer, *, timeout: float | None = 3600.0) -> None:
-        """Создаёт вью и сразу синхронизирует кнопки с состоянием плеера."""
+        """Настраивает кнопки под текущее состояние плеера."""
         super().__init__(timeout=timeout)
         self.player: MusicPlayer = player
         self._primary = _NowPlayingPrimaryRow()
@@ -362,7 +339,7 @@ class NowPlayingView(_MusicView):
         admin_only: bool = False,
         require_current_track: bool = True,
     ) -> bool:
-        """Проверка перед действием по кнопке (тот же канал + права)."""
+        """Проверяет голосовой канал и права участника перед выполнением действия."""
         if self.player.now_playing_view is not self or self.is_finished():
             await safe_send_error(interaction, "Эта панель устарела. Откройте `/nowplaying`.")
             return False
@@ -390,7 +367,7 @@ class NowPlayingView(_MusicView):
         return True
 
     async def _edit(self, interaction: discord.Interaction) -> None:
-        """Перерисовывает now-playing сообщение под актуальное состояние."""
+        """Обновляет основную панель плеера."""
         if not interaction.response.is_done():
             await interaction.response.defer()
         await refresh_now_playing(self.player)
@@ -424,7 +401,7 @@ class NowPlayingView(_MusicView):
         )
 
     async def handle_loop(self, interaction: discord.Interaction) -> None:
-        """Циклит режим повтора: off → track → queue → off."""
+        """Переключает повтор в порядке ``off → track → queue → off``."""
         if not await self._validate(interaction, require_current_track=False):
             return
         next_mode = {
@@ -446,7 +423,7 @@ class NowPlayingView(_MusicView):
         await self._edit(interaction)
 
     async def handle_show_queue(self, interaction: discord.Interaction) -> None:
-        """Показывает очередь эфемерным CV2-сообщением."""
+        """Показывает очередь только нажавшему кнопку участнику."""
         from config import get_settings
 
         page_size = get_settings().music.lavalink.queue_page_size
@@ -455,7 +432,7 @@ class NowPlayingView(_MusicView):
         view.message = await interaction.original_response()
 
     async def on_timeout(self) -> None:
-        """По таймауту убираем кнопки, оставив снимок плеера."""
+        """Убирает кнопки по таймауту, сохраняя снимок плеера."""
         async with self.player.now_playing_lock:
             if self.player.now_playing_view is not self:
                 return

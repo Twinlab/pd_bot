@@ -1,9 +1,6 @@
-"""Тесты для команды quote в коге FunCog.
+"""Выдача цитат из папок, подсказки к /quote и меню сообщения «В цитаты»."""
 
-Этот модуль содержит тесты для функциональности команды quote,
-включая тестирование команды, автокомплита и интеграционные тесты.
-"""
-
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
@@ -11,6 +8,7 @@ import pytest
 from discord.ext import commands
 
 from cogs.fun import FunCog
+from utils import quotes_utils
 
 
 @pytest.fixture
@@ -20,106 +18,56 @@ def fun_cog():
     return FunCog(bot)
 
 
+@pytest.fixture
+def quote_ctx(fun_cog: FunCog) -> MagicMock:
+    ctx = MagicMock(spec=commands.Context)
+    ctx.command = fun_cog.quote
+    ctx.guild = None
+    ctx.send = AsyncMock()
+    return ctx
+
+
 class TestQuoteCommand:
-    """Тесты для команды quote."""
+    """Вызов команды без текстовых цитат в хранилище."""
 
-    @pytest.mark.asyncio
-    @patch("cogs.fun.scan_quotes_folders")
-    async def test_quote_command_no_user_no_users_available(self, mock_scan, fun_cog):
-        """Тест команды quote без пользователя когда нет доступных пользователей."""
-        # Настройка моков
-        mock_scan.return_value = []
-
-        mock_ctx = MagicMock()
-        mock_ctx.send = AsyncMock()
-        mock_ctx.command = MagicMock()
-        mock_ctx.command.name = "quote"
-        mock_ctx.author = MagicMock()
-        mock_ctx.author.id = 123
-        mock_ctx.guild = None
-        mock_ctx.channel = MagicMock()
-        mock_ctx.channel.id = 456
-
+    @patch("cogs.fun.scan_quotes_folders", return_value=[])
+    async def test_quote_command_no_user_no_users_available(self, mock_scan, fun_cog, quote_ctx):
         with patch("cogs.fun.safe_send_error", new=AsyncMock()) as mock_error:
-            await fun_cog.quote.callback(fun_cog, mock_ctx, None)
+            await fun_cog.quote.callback(fun_cog, quote_ctx, None)
 
-        mock_error.assert_awaited_once_with(mock_ctx, "Цитаты не найдены.")
+        mock_scan.assert_called_once()
+        mock_error.assert_awaited_once_with(quote_ctx, "Цитаты не найдены.")
 
-    @pytest.mark.asyncio
-    @patch("cogs.fun.scan_quotes_folders")
+    @patch("cogs.fun.scan_quotes_folders", return_value=["user1", "user2"])
     @patch("cogs.fun.send_random_quote_image")
-    @patch("cogs.fun.random.choice")
+    @patch("cogs.fun.random.choice", return_value="user1")
     async def test_quote_command_no_user_with_users_available(
-        self, mock_choice, mock_send, mock_scan, fun_cog
+        self, mock_choice, mock_send, mock_scan, fun_cog, quote_ctx
     ):
-        """Тест команды quote без пользователя когда есть доступные пользователи."""
-        # Настройка моков
-        mock_scan.return_value = ["user1", "user2"]
-        mock_choice.return_value = "user1"
-        mock_send.return_value = None
+        await fun_cog.quote.callback(fun_cog, quote_ctx, None)
 
-        mock_ctx = MagicMock()
-        mock_ctx.send = AsyncMock()
-        mock_ctx.command = MagicMock()
-        mock_ctx.command.name = "quote"
-        mock_ctx.author = MagicMock()
-        mock_ctx.author.id = 123
-        mock_ctx.guild = None
-        mock_ctx.channel = MagicMock()
-        mock_ctx.channel.id = 456
-
-        await fun_cog.quote.callback(fun_cog, mock_ctx, None)
-
-        # Проверяем, что выбран случайный пользователь и отправлена цитата
+        mock_scan.assert_called_once()
         mock_choice.assert_called_once_with(["user1", "user2"])
-        mock_send.assert_called_once_with(mock_ctx, "user1", embed=False)
+        mock_send.assert_awaited_once_with(quote_ctx, "user1")
 
-    @pytest.mark.asyncio
-    @patch("cogs.fun.validate_folder_exists")
+    @patch("cogs.fun.validate_folder_exists", return_value=True)
     @patch("cogs.fun.send_random_quote_image")
-    async def test_quote_command_with_valid_user(self, mock_send, mock_validate, fun_cog):
-        """Тест команды quote с валидным пользователем."""
-        # Настройка моков
-        mock_validate.return_value = True
-        mock_send.return_value = None
+    async def test_quote_command_with_valid_user(
+        self, mock_send, mock_validate, fun_cog, quote_ctx
+    ):
+        await fun_cog.quote.callback(fun_cog, quote_ctx, "test_user")
 
-        mock_ctx = MagicMock()
-        mock_ctx.command = MagicMock()
-        mock_ctx.command.name = "quote"
-        mock_ctx.author = MagicMock()
-        mock_ctx.author.id = 123
-        mock_ctx.guild = None
-        mock_ctx.channel = MagicMock()
-        mock_ctx.channel.id = 456
-
-        await fun_cog.quote.callback(fun_cog, mock_ctx, "test_user")
-
-        # Проверяем, что функция отправки была вызвана
         mock_validate.assert_called_once_with("test_user")
-        mock_send.assert_called_once_with(mock_ctx, "test_user", embed=False)
+        mock_send.assert_awaited_once_with(quote_ctx, "test_user")
 
-    @pytest.mark.asyncio
-    @patch("cogs.fun.validate_folder_exists")
-    async def test_quote_command_with_invalid_user(self, mock_validate, fun_cog):
-        """Тест команды quote с невалидным пользователем."""
-        # Настройка моков
-        mock_validate.return_value = False
-
-        mock_ctx = MagicMock()
-        mock_ctx.send = AsyncMock()
-        mock_ctx.command = MagicMock()
-        mock_ctx.command.name = "quote"
-        mock_ctx.author = MagicMock()
-        mock_ctx.author.id = 123
-        mock_ctx.guild = None
-        mock_ctx.channel = MagicMock()
-        mock_ctx.channel.id = 456
-
+    @patch("cogs.fun.validate_folder_exists", return_value=False)
+    async def test_quote_command_with_invalid_user(self, mock_validate, fun_cog, quote_ctx):
         with patch("cogs.fun.safe_send_error", new=AsyncMock()) as mock_error:
-            await fun_cog.quote.callback(fun_cog, mock_ctx, "invalid_user")
+            await fun_cog.quote.callback(fun_cog, quote_ctx, "invalid_user")
 
+        mock_validate.assert_called_once_with("invalid_user")
         mock_error.assert_awaited_once_with(
-            mock_ctx, "Цитаты пользователя `invalid_user` не найдены."
+            quote_ctx, "Цитаты пользователя `invalid_user` не найдены."
         )
 
     @pytest.mark.asyncio
@@ -202,62 +150,31 @@ class TestQuoteCommand:
         assert result[0].name == "UPPERCASE"
 
 
-class TestQuoteCommandIntegration:
-    """Интеграционные тесты для команды quote."""
+@pytest.mark.parametrize("user", ["test_user", None])
+async def test_quote_sends_original_attachment(
+    fun_cog: FunCog,
+    quote_ctx: MagicMock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    user: str | None,
+) -> None:
+    """Проверяет путь от вызова команды до байтов старой картинки без подмены выдачи."""
+    monkeypatch.setattr(quotes_utils, "_folder_listing_cache", {})
+    monkeypatch.setattr(quotes_utils, "_folders_list_cache", None)
+    monkeypatch.setattr(quotes_utils, "get_quotes_path", lambda: tmp_path)
+    folder = tmp_path / "test_user"
+    folder.mkdir()
+    (folder / "original.PNG").write_bytes(b"image")
+    (folder / "skip.txt").write_bytes(b"other")
 
-    @pytest.mark.asyncio
-    @patch("cogs.fun.validate_folder_exists")
-    @patch("cogs.fun.send_random_quote_image")
-    async def test_quote_command_full_flow_with_user(self, mock_send, mock_validate, fun_cog):
-        """Тест полного потока команды quote с указанием пользователя."""
-        # Настройка моков для успешного выполнения
-        mock_validate.return_value = True
-        mock_send.return_value = None
+    await fun_cog.quote.callback(fun_cog, quote_ctx, user)
 
-        mock_ctx = MagicMock()
-        mock_ctx.command = MagicMock()
-        mock_ctx.command.name = "quote"
-        mock_ctx.author = MagicMock()
-        mock_ctx.author.id = 123
-        mock_ctx.guild = None
-        mock_ctx.channel = MagicMock()
-        mock_ctx.channel.id = 456
-
-        await fun_cog.quote.callback(fun_cog, mock_ctx, "test_user")
-
-        # Проверяем последовательность вызовов
-        mock_validate.assert_called_once_with("test_user")
-        mock_send.assert_called_once_with(mock_ctx, "test_user", embed=False)
-
-    @pytest.mark.asyncio
-    @patch("cogs.fun.scan_quotes_folders")
-    @patch("cogs.fun.send_random_quote_image")
-    @patch("cogs.fun.random.choice")
-    async def test_quote_command_full_flow_without_user(
-        self, mock_choice, mock_send, mock_scan, fun_cog
-    ):
-        """Тест полного потока команды quote без указания пользователя."""
-        # Настройка моков
-        mock_scan.return_value = ["user1", "user2"]
-        mock_choice.return_value = "user1"
-        mock_send.return_value = None
-
-        mock_ctx = MagicMock()
-        mock_ctx.send = AsyncMock()
-        mock_ctx.command = MagicMock()
-        mock_ctx.command.name = "quote"
-        mock_ctx.author = MagicMock()
-        mock_ctx.author.id = 123
-        mock_ctx.guild = None
-        mock_ctx.channel = MagicMock()
-        mock_ctx.channel.id = 456
-
-        await fun_cog.quote.callback(fun_cog, mock_ctx, None)
-
-        # Проверяем последовательность вызовов
-        mock_scan.assert_called_once()
-        mock_choice.assert_called_once_with(["user1", "user2"])
-        mock_send.assert_called_once_with(mock_ctx, "user1", embed=False)
+    quote_ctx.send.assert_awaited_once()
+    sent = quote_ctx.send.await_args.kwargs
+    assert sent["file"].filename == "original.PNG"
+    assert sent["file"].fp.read() == b"image"
+    assert sent["ephemeral"] is False
+    assert "embed" not in sent
 
 
 class TestAddQuoteContextMenu:

@@ -1,8 +1,4 @@
-"""Модуль для генерации и отправки отчетов об игровой активности пользователей.
-
-Содержит функции для формирования и отправки ежедневных и ежемесячных отчетов
-об игровой активности пользователей в указанный канал Discord.
-"""
+"""Ежедневные и ежемесячные отчёты об игровой активности."""
 
 import logging
 from collections import defaultdict
@@ -23,7 +19,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("bot.utils.activity")
 
-# Словарь для названий месяцев
 MONTH_NAMES_RU = {
     1: "Январь",
     2: "Февраль",
@@ -41,14 +36,7 @@ MONTH_NAMES_RU = {
 
 
 async def _get_report_channel(bot: discord.Client) -> discord.TextChannel | None:
-    """Находит и возвращает канал для отправки отчетов из ``bot.settings``.
-
-    Args:
-        bot: Экземпляр бота Discord (ожидается атрибут ``settings``).
-
-    Returns:
-        Объект discord.TextChannel или None, если канал не найден.
-    """
+    """Находит текстовый канал для отчётов в кэше бота."""
     settings = getattr(bot, "settings", None)
     if settings is None:
         logger.error("У бота нет атрибута settings — не могу определить канал для отчётов.")
@@ -151,18 +139,7 @@ async def send_daily_report(
 
 
 def _get_monthly_summary_text(data: dict[int, dict[str, int]], month: int, year: int) -> str:
-    """Формирует текстовую сводку для ежемесячного отчета.
-
-    Использует краткий формат времени.
-
-    Args:
-        data: Словарь с данными активности {user_id: {game_name: seconds}}.
-        month: Номер месяца.
-        year: Год.
-
-    Returns:
-        Строка с общей статистикой за месяц.
-    """
+    """Формирует сводку за месяц по числу игроков и времени в играх."""
     total_users = len(data)
     all_games: dict[str, dict[str, Any]] = defaultdict(lambda: {"players": 0, "time": 0})
     total_time_all_games = 0
@@ -193,9 +170,7 @@ def _get_monthly_summary_text(data: dict[int, dict[str, int]], month: int, year:
     summary = f"## 📊 Общая статистика за {month_str} {year}\n"
     summary += f"👥 Всего активных игроков: **{total_users}**\n"
     summary += f"🎮 Уникальных игр: **{total_unique_games}**\n"
-    summary += (
-        "⏱️ Общее время в играх: **" + format_time_short(total_time_all_games) + "**\n\n"
-    )  # Краткий формат времени
+    summary += "⏱️ Общее время в играх: **" + format_time_short(total_time_all_games) + "**\n\n"
 
     if most_popular_game_name:
         players_str = (
@@ -205,11 +180,10 @@ def _get_monthly_summary_text(data: dict[int, dict[str, int]], month: int, year:
         )
         summary += f"🏆 Самая популярная игра: **{most_popular_game_name}** ({players_str})\n"
     if most_time_game_name and most_time_game_name != most_popular_game_name:
-        # Показываем игру с наибольшим временем, только если она не совпадает с самой популярной
         summary += (
             f"⭐ Игра с наибольшим временем: **{most_time_game_name}** "
             f"({format_time_short(max_time)})\n"
-        )  # Краткий формат времени
+        )
 
     return summary
 

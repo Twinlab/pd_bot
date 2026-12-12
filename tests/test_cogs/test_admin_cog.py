@@ -359,7 +359,7 @@ class TestRestartCommand:
         """Тест успешного перезапуска как префиксной команды."""
         mock_bot.close = AsyncMock()
         mock_context.interaction = None # Префиксная команда
-        
+
         with patch("asyncio.sleep", new_callable=AsyncMock):
             await admin_cog.restart.callback(admin_cog, mock_context)
 

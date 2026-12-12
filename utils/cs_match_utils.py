@@ -1,9 +1,4 @@
-"""Утилиты для получения и отображения информации о матчах CS2 через FACEIT.
-
-Модуль зеркалит :mod:`utils.dota_match_utils`: ищет последний матч игрока среди
-привязанных аккаунтов FACEIT, тянет детали матча и статистику игрока, считает
-recent W-L и рисует тот же Components V2 контейнер, что и Dota-команда.
-"""
+"""Загрузка последнего матча CS2 из FACEIT и сборка карточки для Discord."""
 
 import asyncio
 import logging
@@ -15,15 +10,15 @@ import discord
 from discord.ext import commands
 
 from utils.cs_api import faceit_get_with_retry
-from utils.cs_links_data_manager import CsLink
 from utils.match_card import CsCardData, fetch_image_bytes, load_map_image, render_cs_card
+from utils.models import CsLink
 from utils.ui import image_card
 
 logger = logging.getLogger("bot.utils.cs_match_utils")
 
 
 def _player_faction(item: dict[str, Any], player_id: str) -> str | None:
-    """Определяет, за какую фракцию (faction1/faction2) играл игрок в матче истории."""
+    """Определяет команду игрока в записи истории FACEIT."""
     teams = item.get("teams", {})
     for faction in ("faction1", "faction2"):
         players = teams.get(faction, {}).get("players", [])
@@ -33,7 +28,7 @@ def _player_faction(item: dict[str, Any], player_id: str) -> str | None:
 
 
 def _item_is_win(item: dict[str, Any], player_id: str) -> bool | None:
-    """Возвращает True/False — победил ли игрок в матче истории, или None если неясно."""
+    """Возвращает признак победы или None, если исход неизвестен."""
     faction = _player_faction(item, player_id)
     if faction is None:
         return None
@@ -44,17 +39,7 @@ def _item_is_win(item: dict[str, Any], player_id: str) -> bool | None:
 
 
 def _compute_lobby_avg_level(item: dict[str, Any]) -> float | None:
-    """Считает средний FACEIT-уровень лобби по ростеру матча из истории.
-
-    Элемент истории уже содержит ``skill_level`` каждого игрока обеих команд,
-    поэтому среднее по лобби берётся без дополнительных запросов к API.
-
-    Args:
-        item: Элемент ответа /players/{id}/history.
-
-    Returns:
-        Средний уровень (округлён до 1 знака) или None, если уровней нет.
-    """
+    """Считает средний уровень обеих команд по истории без запросов профилей."""
     teams = item.get("teams", {})
     levels: list[int] = []
     for faction in ("faction1", "faction2"):
@@ -68,7 +53,7 @@ def _compute_lobby_avg_level(item: dict[str, Any]) -> float | None:
 
 
 def _compute_recent_wl(items: list[dict[str, Any]], player_id: str) -> tuple[int, int]:
-    """Считает recent W-L по списку матчей истории."""
+    """Считает победы и поражения в последних матчах."""
     wins = 0
     losses = 0
     for item in items:
@@ -81,10 +66,7 @@ def _compute_recent_wl(items: list[dict[str, Any]], player_id: str) -> tuple[int
 
 
 def _compute_recent_results(items: list[dict[str, Any]], player_id: str) -> list[bool]:
-    """Упорядоченная (свежие первыми) последовательность исходов для плиток W/L.
-
-    Матчи с неопределённым результатом пропускаются — в ряд идут только явные W/L.
-    """
+    """Сохраняет порядок матчей в истории, пропуская неизвестные результаты."""
     results: list[bool] = []
     for item in items:
         outcome = _item_is_win(item, player_id)
@@ -129,19 +111,16 @@ def _extract_match_stats(
 async def get_cs_match_data(
     player_ids: list[str], api_key: str, recent_count: int
 ) -> dict[str, Any] | None:
-    """Получает данные о последнем матче CS2 среди привязанных аккаунтов FACEIT.
-
-    Находит самый свежий матч (по ``finished_at``) среди всех ``player_ids``,
-    затем параллельно тянет статистику матча и профиль игрока.
+    """Выбирает последний завершённый матч среди привязанных аккаунтов FACEIT.
 
     Args:
-        player_ids: Список FACEIT player_id пользователя.
+        player_ids: ID игроков FACEIT.
         api_key: Ключ FACEIT Data API.
-        recent_count: Сколько последних матчей брать для recent W-L.
+        recent_count: Сколько матчей брать для расчёта побед и поражений.
 
     Returns:
-        Словарь с ключами ``item``, ``stats``, ``player``, ``recent_wl``,
-        ``player_id`` или None при ошибке/отсутствии матчей.
+        Матч, статистика, профиль, последние результаты и ID игрока.
+        Если не удалось получить матч или его статистику, возвращает None.
     """
     if not player_ids:
         return None
@@ -238,27 +217,17 @@ def _to_float(value: Any, default: float = 0.0) -> float:
         return default
 
 
-# Средние по лиге значения из reverse-engineered формулы HLTV 1.0
-# (kills/round, survived/round, weighted-multikills/round).
+# Средние показатели за раунд для формулы HLTV 1.0.
 _HLTV_AVG_KPR = 0.679
 _HLTV_AVG_SPR = 0.317
 _HLTV_AVG_RMK = 1.277
 
 
 def _compute_hltv1_rating(player_stats: dict[str, Any], rounds: int) -> float | None:
-    """Считает приближённый HLTV 1.0 rating из сырых статов FACEIT.
+    """Оценивает рейтинг HLTV 1.0 по статистике FACEIT.
 
-    FACEIT не отдаёт готовый Rating/Swing через Data API, поэтому считаем его сами
-    по общепринятой формуле ``(KillRating + 0.7*SurvivalRating + MultiKillRating) /
-    2.7``. HLTV 2.x недоступна (нужен KAST, которого в API нет), так что число
-    близкое к рейтингу из комнаты FACEIT, но не совпадает с ним точь-в-точь.
-
-    Args:
-        player_stats: Карта статов игрока за карту (``Kills``, ``Deaths`` и т.д.).
-        rounds: Сыграно раундов на карте.
-
-    Returns:
-        Рейтинг, округлённый до 2 знаков, или None если число раундов неизвестно.
+    Для расчёта HLTV 2.x не хватает KAST, поэтому оценка может отличаться
+    от рейтинга в комнате матча. Без числа раундов возвращает None.
     """
     if rounds <= 0:
         return None
@@ -285,10 +254,7 @@ async def handle_cs_lastmatch(
     links: list[CsLink],
     member: discord.Member | None = None,
 ) -> None:
-    """Основная логика команды /cslastmatch.
-
-    Получает данные о последнем матче CS2, форматирует их и отправляет в виде
-    Components V2 контейнера.
+    """Отправляет карточку последнего матча CS2 в Discord.
 
     Args:
         ctx: Контекст команды Discord.
@@ -342,8 +308,7 @@ async def handle_cs_lastmatch(
     hs_percent = _to_int(player_stats.get("Headshots %"))
     mvps = _to_int(player_stats.get("MVPs"))
 
-    # FACEIT advanced-статы: показываем «—», если поля нет в ответе, чтобы не
-    # выдавать отсутствие данных за честный ноль.
+    # Прочерк отличает недоступную метрику от нулевого результата.
     entry_count = player_stats.get("Entry Count")
     entry_wins = player_stats.get("Entry Wins")
     entry_str = f"{_to_int(entry_wins)}/{_to_int(entry_count)}" if entry_count is not None else "—"
@@ -365,8 +330,7 @@ async def handle_cs_lastmatch(
     rounds_played = _to_int(round_stats.get("Rounds")) or (player_score + opp_score)
     rating = _compute_hltv1_rating(player_stats, rounds_played)
 
-    # По рейтингу комментарий точнее, чем по голому K/D; если рейтинг посчитать
-    # не удалось — откатываемся на старый критерий по K/D.
+    # Без числа раундов рейтинг недоступен, поэтому для оценки остаётся K/D.
     if rating is not None:
         score_metric, good, bad = rating, 1.15, 0.85
     else:
@@ -457,8 +421,6 @@ async def handle_cs_lastmatch(
         match_links.append(("FACEIT матч", faceit_url))
     match_links.append(("Профиль", f"https://www.faceit.com/en/players/{nickname}"))
 
-    # PNG вставляем в Components V2 через attachment:// — контейнер сохраняет
-    # accent-полосу (зелёная/красная) и кнопки-ссылки в одном сообщении.
     view = image_card(
         media="attachment://cs_match.png",
         accent=accent,

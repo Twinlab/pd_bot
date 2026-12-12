@@ -57,8 +57,6 @@ class TimeoutConfig(BaseModel):
         activity_periodic_save: Интервал периодического сохранения (сек)
         log_check_interval: Интервал проверки логов (сек)
         purge_rate_limit: Лимит частоты очистки сообщений (сек)
-        giveaway_min_duration: Минимальная длительность розыгрыша (сек)
-        giveaway_max_duration: Максимальная длительность розыгрыша (сек)
     """
 
     activity_min_record: int = 10
@@ -67,13 +65,10 @@ class TimeoutConfig(BaseModel):
     activity_periodic_save: int = 300
     log_check_interval: int = 5
     purge_rate_limit: int = 10
-    giveaway_min_duration: int = 10
-    giveaway_max_duration: int = 604800
     admin_purge_threshold: int = 10
     admin_purge_delete_after: int = 5
     admin_restart_delay: float = 0.5
     old_message_delete_delay: float = 0.5
-    update_restart_delay: int = 1
 
 
 class LimitConfig(BaseModel):
@@ -92,9 +87,7 @@ class LimitConfig(BaseModel):
     purge_min_count: int = 1
     links_max_per_user: int = 5
     activity_items_per_page: int = 10
-    giveaway_participants_chunk: int = 1900
     twitch_streamers_chunk: int = 900
-    update_output_max_length: int = 1900
     logging_buffer_overhead: int = 10
     discord_api_days_limit: int = 14
     history_multiplier: int = 2
@@ -236,22 +229,6 @@ class MusicConfig(BaseModel):
     voice: MusicVoiceConfig = MusicVoiceConfig()
 
 
-class GiveawayConfig(BaseModel):
-    """Конфигурация модуля розыгрышей.
-
-    Attributes:
-        min_duration: Минимальная длительность розыгрыша (секунды)
-        max_duration: Максимальная длительность розыгрыша (секунды)
-        max_description_length: Максимальная длина описания розыгрыша
-        participation_emoji: Эмодзи для участия в розыгрыше
-    """
-
-    min_duration: int = 10
-    max_duration: int = 604800  # 7 дней
-    max_description_length: int = 4000
-    participation_emoji: str = "🎉"
-
-
 class TwitchConfig(BaseModel):
     """Конфигурация Twitch модуля.
 
@@ -352,19 +329,10 @@ class DeathbattleConfig(BaseModel):
 
 
 class QuotesConfig(BaseModel):
-    """Конфигурация модуля quotes для отправки случайных изображений.
-
-    Attributes:
-        assets_path: Путь к папке с изображениями
-        supported_extensions: Поддерживаемые расширения файлов
-        view_timeout: Таймаут для UI компонентов в секундах
-        max_folders_in_select: Максимальное количество папок в select menu
-    """
+    """Старая коллекция изображений и ограничения для новых карточек цитат."""
 
     assets_path: str = "assets/quotes"
     supported_extensions: list[str] = [".jpg", ".jpeg", ".png", ".gif", ".webp"]
-    view_timeout: int = 300  # 5 минут
-    max_folders_in_select: int = 25  # Discord лимит для select options
     generated_path: str = "data/quotes"
     max_total_bytes: int = Field(default=256 * 1024 * 1024, ge=1024 * 1024)
     max_card_bytes: int = Field(default=256 * 1024, ge=64 * 1024, le=1024 * 1024)
@@ -578,25 +546,15 @@ class TopReactionsConfig(BaseModel):
 class UserReaction(BaseModel):
     """Конфигурация одной реакции на сообщение пользователя."""
 
-    chance: float = Field(..., ge=0.0, le=1.0)  # Вероятность от 0.0 до 1.0
+    chance: float = Field(..., ge=0.0, le=1.0)
     response: str
-    enabled: bool = True  # Выключатель: enabled: false в YAML отключает реакцию, не удаляя её
+    enabled: bool = True
 
 
 class ReactionsConfig(BaseModel):
     """Конфигурация реакций на сообщения."""
 
     user_reactions: dict[int, list[UserReaction]] = {}
-
-
-class UpdateSettings(BaseModel):
-    """Конфигурация модуля обновления.
-
-    Attributes:
-        restart_command: Команда для перезапуска бота (опционально)
-    """
-
-    restart_command: str | None = None
 
 
 class Messages(BaseModel):
@@ -675,29 +633,23 @@ class BotSettings(BaseSettings):
     prefix: str = Field(default="!", alias="BOT_PREFIX")
     environment: Environment = Field(default=Environment.PRODUCTION, alias="BOT_ENVIRONMENT")
 
-    # ID единственной гильдии бота. Если задан — slash-команды синкаются точечно
-    # в эту гильдию (применяются мгновенно). Если 0/None — глобальный синк
-    # (раскатка до часа). Single-guild дизайн: держим один ID, а не список.
+    # Без GUILD_ID команды синхронизируются глобально.
     guild_id: int | None = Field(default=None, alias="GUILD_ID")
 
-    # Опциональные API ключи
     twitch_client_id: str | None = Field(default=None, alias="TWITCH_CLIENT_ID")
     twitch_client_secret: str | None = Field(default=None, alias="TWITCH_CLIENT_SECRET")
     proxy_url: str | None = Field(default=None, alias="PROXY_URL")
 
-    # Danbooru — аутентификация для аниме-модуля (опционально, но рекомендуется:
-    # без неё работает анонимно с лимитом в 2 тега на запрос).
+    # Без учётных данных бот обращается к Danbooru анонимно.
     danbooru_login: str | None = Field(default=None, alias="DANBOORU_LOGIN")
     danbooru_api_key: str | None = Field(default=None, alias="DANBOORU_API_KEY")
     danbooru_user_id: int | None = Field(default=None, gt=0, alias="DANBOORU_USER_ID")
 
-    # Lavalink — параметры подключения берутся из переменных окружения и затем
-    # переносятся в music.lavalink через model_validator ниже.
+    # Плоские переменные LAVALINK_* переопределяют вложенные настройки music.lavalink.
     lavalink_host: str | None = Field(default=None, alias="LAVALINK_HOST")
     lavalink_port: int | None = Field(default=None, alias="LAVALINK_PORT")
     lavalink_password: str | None = Field(default=None, alias="LAVALINK_SERVER_PASSWORD")
 
-    # Конфигурационные блоки
     channels: ChannelConfig = ChannelConfig()
     timeouts: TimeoutConfig = TimeoutConfig()
     limits: LimitConfig = LimitConfig()
@@ -705,14 +657,12 @@ class BotSettings(BaseSettings):
     messages: Messages = Messages()
     anime: AnimeConfig = AnimeConfig()
     music: MusicConfig = MusicConfig()
-    giveaway: GiveawayConfig = GiveawayConfig()
     twitch: TwitchConfig = TwitchConfig()
     fun: FunConfig = FunConfig()
     activity: ActivityConfig = ActivityConfig()
     user_stats: UserStatsConfig = UserStatsConfig()
     dota: DotaConfig = DotaConfig()
     cs: CsConfig = CsConfig()
-    update: UpdateSettings = UpdateSettings()
     reactions: ReactionsConfig = ReactionsConfig()
     top_reactions: TopReactionsConfig = TopReactionsConfig()
     party: PartyConfig = PartyConfig()
@@ -759,7 +709,6 @@ class BotSettings(BaseSettings):
                 with open(config_path, encoding="utf-8") as f:
                     yaml_data = yaml.safe_load(f) or {}
 
-                # Проверяем, что yaml_data является словарем
                 if not isinstance(yaml_data, dict):
                     raise ValueError(
                         f"YAML файл {config_file} должен содержать словарь, "
@@ -786,33 +735,18 @@ class BotSettings(BaseSettings):
         return discord.Color(int(hex_color[1:], 16))
 
 
-# Глобальный экземпляр
 _settings: BotSettings | None = None
 
 
 def get_settings() -> BotSettings:
-    """Получает экземпляр настроек бота.
-
-    Returns:
-        Глобальный экземпляр настроек бота
-    """
+    """Возвращает настройки бота, загруженные при первом обращении."""
     global _settings
-    # В тестах всегда создаем новый экземпляр для учета изменений переменных окружения
-    import sys
-
-    if "pytest" in sys.modules:
-        return BotSettings.load_from_yaml()
-
     if _settings is None:
         _settings = BotSettings.load_from_yaml()
     return _settings
 
 
 def reload_settings() -> None:
-    """Перезагружает настройки бота.
-
-    Note:
-        Сбрасывает глобальный кэш и загружает настройки заново
-    """
+    """Заново читает настройки и обновляет кэш процесса."""
     global _settings
     _settings = BotSettings.load_from_yaml()

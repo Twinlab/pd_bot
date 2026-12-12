@@ -34,7 +34,6 @@ def mock_channel():
     channel = AsyncMock(spec=discord.TextChannel)
     channel.send = AsyncMock()
 
-    # Создаем мок для гильдии
     guild = MagicMock()
     guild.name = "Test Guild"
 
@@ -201,7 +200,6 @@ def test_get_monthly_summary_text_same_popular_and_time_game(sample_activity_dat
 
     summary = _get_monthly_summary_text(data, 5, 2024)
 
-    # Проверяем, что есть информация о самой популярной игре
     assert "Самая популярная игра: **Game1**" in summary
 
     # Проверяем, что нет дублирования информации об игре с наибольшим временем
@@ -229,7 +227,6 @@ async def test_send_daily_report_no_data(mock_bot, mock_channel, mock_data_manag
 
     assert result is True
     mock_channel.send.assert_called_once()
-    # Проверяем, что в сообщении есть фраза "никто не играл"
     assert "никто не играл" in mock_channel.send.call_args[0][0]
 
 
@@ -259,12 +256,10 @@ async def test_send_daily_report_with_data(
         assert call_args.args[1] == sample_activity_data
         assert call_args.kwargs["report_type"] == "daily"
         assert "date_str" in call_args.kwargs  # Проверяем наличие параметра date_str
-        # Проверяем, что было отправлено сообщение с контентом и view
         mock_channel.send.assert_called_once()
         assert mock_channel.send.call_args.kwargs["content"] == "Test Content"
         assert mock_channel.send.call_args.kwargs["view"] is mock_view
         assert mock_channel.send.call_args.kwargs["allowed_mentions"].to_dict() == {"parse": []}
-        # Проверяем, что сообщение было сохранено в view
         assert mock_view.message is mock_channel.send.return_value
 
 
@@ -305,7 +300,6 @@ async def test_send_monthly_report_no_data(mock_bot, mock_channel, mock_data_man
 
     assert result is True
     mock_channel.send.assert_called_once()
-    # Проверяем, что в сообщении есть фраза "Нет данных"
     assert "Нет данных" in mock_channel.send.call_args[0][0]
     assert "Май 2024" in mock_channel.send.call_args[0][0]
 
@@ -325,11 +319,8 @@ async def test_send_monthly_report_with_data(
         result = await send_monthly_report(2024, 5, mock_bot, mock_data_manager)
 
         assert result is True
-        # Проверяем, что было отправлено сообщение
         mock_channel.send.assert_called_once()
-        # Проверяем, что в сообщении есть заголовок
         assert "# 📊 Ежемесячный отчет за Май 2024" in mock_channel.send.call_args[0][0]
-        # Проверяем, что была вызвана функция _get_monthly_summary_text
         mock_summary.assert_called_once_with(sample_activity_data, 5, 2024)
 
 
@@ -371,7 +362,6 @@ async def test_run_automatic_daily_report(mock_cog, mock_channel):
     """Проверяет полную логику автоматического ежедневного отчета."""
     # Мокаем datetime.now, чтобы вернуть фиксированную дату
     with patch("utils.activity.reports.datetime") as mock_datetime:
-        # Создаем мок для now
         mock_now = MagicMock()
         mock_datetime.now.return_value = mock_now
 
@@ -382,11 +372,9 @@ async def test_run_automatic_daily_report(mock_cog, mock_channel):
 
         # Настраиваем мок для _get_report_channel, чтобы вернуть mock_channel
         with patch("utils.activity.reports._get_report_channel", return_value=mock_channel):
-            # Настраиваем мок для send_daily_report
             with patch("utils.activity.reports.send_daily_report") as mock_send_report:
                 await run_automatic_daily_report(mock_cog)
 
-                # Проверяем, что был вызван update_current_activities
                 mock_cog.update_current_activities.assert_called_once()
 
                 # Проверяем, что был вызван send_daily_report с правильными параметрами
@@ -398,7 +386,6 @@ async def test_run_automatic_daily_report(mock_cog, mock_channel):
                     mock_cog.data_manager,
                 )
 
-                # Проверяем, что был вызван transfer_daily_to_monthly
                 mock_cog.data_manager.transfer_daily_to_monthly.assert_called_once_with(yesterday)
                 mock_cog.data_manager.get_pending_daily_dates.assert_awaited_once_with(today)
 
@@ -408,7 +395,6 @@ async def test_run_automatic_daily_report_transfer_failure(mock_cog, mock_channe
     """Проверяет обработку ошибки при переносе данных."""
     # Мокаем datetime.now, чтобы вернуть фиксированную дату
     with patch("utils.activity.reports.datetime") as mock_datetime:
-        # Создаем мок для now
         mock_now = MagicMock()
         mock_datetime.now.return_value = mock_now
 
@@ -419,14 +405,12 @@ async def test_run_automatic_daily_report_transfer_failure(mock_cog, mock_channe
 
         # Настраиваем мок для _get_report_channel, чтобы вернуть mock_channel
         with patch("utils.activity.reports._get_report_channel", return_value=mock_channel):
-            # Настраиваем мок для send_daily_report
             with patch("utils.activity.reports.send_daily_report"):
                 # Настраиваем transfer_daily_to_monthly, чтобы вернуть False (ошибка)
                 mock_cog.data_manager.transfer_daily_to_monthly.return_value = False
 
                 await run_automatic_daily_report(mock_cog)
 
-                # Проверяем, что был вызван transfer_daily_to_monthly
                 mock_cog.data_manager.transfer_daily_to_monthly.assert_called_once()
 
 
@@ -524,7 +508,6 @@ async def test_run_automatic_monthly_report_first_day(mock_cog, mock_channel):
     """Проверяет отправку отчета, если сегодня 1-е число."""
     # Мокаем datetime.now, чтобы вернуть 1-е число
     with patch("utils.activity.reports.datetime") as mock_datetime:
-        # Создаем мок для now
         mock_now = MagicMock()
         mock_datetime.now.return_value = mock_now
 
@@ -534,11 +517,9 @@ async def test_run_automatic_monthly_report_first_day(mock_cog, mock_channel):
         mock_now.day = 1
         mock_now.date.return_value = mock_today
 
-        # Создаем мок для replace
         mock_first_day = MagicMock()
         mock_today.replace.return_value = mock_first_day
 
-        # Создаем мок для last_day_of_prev_month
         mock_last_day = MagicMock()
         mock_last_day.month = 4  # Апрель
         mock_last_day.year = 2024
@@ -548,7 +529,6 @@ async def test_run_automatic_monthly_report_first_day(mock_cog, mock_channel):
 
         # Настраиваем мок для _get_report_channel, чтобы вернуть mock_channel
         with patch("utils.activity.reports._get_report_channel", return_value=mock_channel):
-            # Настраиваем мок для send_monthly_report
             with patch("utils.activity.reports.send_monthly_report") as mock_send_report:
                 await run_automatic_monthly_report(mock_cog)
 

@@ -12,12 +12,6 @@ def test_palette_values_are_colours() -> None:
         assert isinstance(value, discord.Colour)
 
 
-def test_result_accent_switches_on_outcome() -> None:
-    """Победа — зелёный (SUCCESS), поражение — красный (ERROR)."""
-    assert colors.result_accent(True) == colors.SUCCESS
-    assert colors.result_accent(False) == colors.ERROR
-
-
 def test_link_button_is_link_style() -> None:
     """link_button создаёт кнопку-ссылку с переданными label/url."""
     btn = link_button("FACEIT", "https://faceit.com")
@@ -37,7 +31,7 @@ def test_image_card_full_structure() -> None:
     """image_card раскладывает текст-сверху → картинку → текст-снизу → ссылки."""
     view = image_card(
         media="attachment://card.png",
-        accent=colors.result_accent(True),
+        accent=colors.SUCCESS,
         text_above=["# Заголовок", "### подзаголовок"],
         text_below=["мета"],
         links=[("Профиль", "https://example.com")],

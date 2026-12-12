@@ -1,21 +1,9 @@
-"""
-Основной файл для запуска Discord бота, инициализации и загрузки компонентов.
-
-Этот модуль содержит точку входа в приложение, настройку логирования,
-инициализацию бота Discord и загрузку всех необходимых компонентов.
-Он отвечает за:
-- Настройку системы логирования
-- Загрузку конфигурации из файла
-- Инициализацию бота с нужными интентами
-- Загрузку когов и обработчиков событий
-- Запуск бота
-"""
+"""Запуск PD Bot и завершение работы Discord, сетевых клиентов и SQLite."""
 
 import asyncio
 import logging
 import os
 import signal
-import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -24,21 +12,12 @@ import discord
 from discord import Intents, app_commands
 from discord.ext import commands
 
-from config import get_settings
+from config import BotSettings, get_settings
 from utils.database import DB_PATH, close_database, initialize_database
-from utils.dota_api import prune_expired_cache
 from utils.error_handler import handle_app_command_error
+from utils.game_api import prune_expired_cache
 from utils.logging_utils import setup_logging
 
-# Настройка расширенного логирования
-log_path = setup_logging(
-    log_dir="logs",
-    log_level=logging.INFO,
-    enable_json_logs=True,
-    enable_console_logs=True,
-)
-
-# Получаем логгер для текущего модуля
 logger: logging.Logger = logging.getLogger("bot.main")
 
 BOT_CLOSE_TIMEOUT_SECONDS = 3.0
@@ -51,20 +30,8 @@ def get_runtime_revision() -> str:
     return os.getenv("BOT_REVISION", "").strip() or "development"
 
 
-# Настройка интентов бота
-intents: Intents = Intents.default()
-intents.message_content = True
-intents.messages = True
-intents.members = True
-intents.presences = True
-
-
 class AppCommandTree(app_commands.CommandTree):
-    """Дерево slash-команд с единым обработчиком ошибок.
-
-    Всё, что не поймал ``@command_error_handler`` внутри тела команды, прилетает
-    в ``on_error`` вместо «interaction failed» у пользователя.
-    """
+    """Передаёт ошибки slash-команд общему обработчику."""
 
     async def on_error(
         self,
@@ -74,46 +41,27 @@ class AppCommandTree(app_commands.CommandTree):
         await handle_app_command_error(interaction, error)
 
 
-# Определение кастомного класса бота
 class MyBot(commands.Bot):
-    """Кастомный класс бота, наследуемый от commands.Bot.
+    """Discord-бот с общими настройками и путём к журналу текущего запуска."""
 
-    Добавляет атрибуты settings и log_file_path для доступа к конфигурации
-    и пути к файлу логов соответственно.
-    """
+    def __init__(self, settings: BotSettings, log_path: Path) -> None:
+        """Создаёт клиента с настройками и журналом текущего запуска."""
+        intents = Intents.default()
+        intents.message_content = True
+        intents.messages = True
+        intents.members = True
+        intents.presences = True
 
-    settings: Any  # BotSettings
-    log_file_path: str
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        """Инициализирует кастомного бота.
-
-        Args:
-            *args: Позиционные аргументы для commands.Bot.
-            **kwargs: Именованные аргументы для commands.Bot.
-        """
-        super().__init__(*args, **kwargs)
-        # Атрибуты config и log_file_path будут установлены после инициализации экземпляра
+        super().__init__(command_prefix=settings.prefix, intents=intents, tree_cls=AppCommandTree)
+        self.settings = settings
+        self.log_file_path = str(log_path)
 
     async def setup_hook(self) -> None:
-        """Синхронизирует дерево команд один раз за процесс.
+        """Синхронизирует команды один раз перед подключением к Gateway.
 
-        ``setup_hook`` вызывается после логина, но до коннекта к gateway и ровно
-        один раз за запуск — поэтому здесь не нужен ручной флаг «синкали уже», как
-        было в ``on_ready`` (тот срабатывает на каждый reconnect). Коги к этому
-        моменту уже загружены в :func:`main` до ``bot.start``, так что дерево
-        заполнено. Persistent-вью по-прежнему регистрируются в ``cog_load`` когов.
+        При синхронизации с одним сервером удаляет глобальные дубликаты команд.
         """
-        await self._sync_commands()
-
-    async def _sync_commands(self) -> None:
-        """Синхронизирует slash-команды.
-
-        Single-guild дизайн: при заданном ``guild_id`` команды живут только в этой
-        гильдии и применяются мгновенно; глобальную копию очищаем, иначе команды
-        задваиваются. Без ``guild_id`` — обычный глобальный синк (раскатка до часа).
-        """
-        guild_id = get_settings().guild_id
+        guild_id = self.settings.guild_id
         logger.info("Синхронизация slash-команд...")
         try:
             if guild_id:
@@ -134,51 +82,10 @@ class MyBot(commands.Bot):
             logger.error(f"Не удалось синхронизировать команды: {e}")
 
 
-def initialize_bot() -> MyBot:
-    """Инициализирует бота с настройками."""
-    # Загрузка конфигурации ДО создания экземпляра бота
-    settings = get_settings()
+async def load_cogs(bot: MyBot) -> None:
+    """Загружает коги и обработчики событий.
 
-    # Проверка наличия токена ДО создания бота (только если не в тестах)
-    if not settings.bot_token or (
-        settings.bot_token == "test_token_here" and "pytest" not in sys.modules
-    ):
-        logger.critical("Токен бота (BOT_TOKEN) не найден в .env! Запуск невозможен.")
-        sys.exit(1)
-
-    # Создание экземпляра бота с префиксом из конфига
-    bot_instance: MyBot = MyBot(
-        command_prefix=settings.prefix, intents=intents, tree_cls=AppCommandTree
-    )
-    bot_instance.settings = settings  # Новый способ доступа
-    bot_instance.log_file_path = str(log_path)  # Передаём путь к текущему логу в cog
-
-    return bot_instance
-
-
-# Глобальные переменные для совместимости с тестами
-settings = get_settings()
-
-# Создание экземпляра бота
-if "pytest" not in sys.modules:
-    # В продакшене используем полную инициализацию
-    bot: MyBot = initialize_bot()
-else:
-    # В тестах создаем бота без проверок токена
-    bot_instance: MyBot = MyBot(
-        command_prefix=settings.prefix, intents=intents, tree_cls=AppCommandTree
-    )
-    bot_instance.settings = settings
-    bot_instance.log_file_path = str(log_path)
-    bot = bot_instance
-
-
-async def load_cogs() -> None:
-    """Сканирует ``cogs/`` и загружает все коги + обработчики из ``handlers/``.
-
-    Fail-fast: при ошибке загрузки любого кога или обработчика выбрасывает
-    исключение наружу. Молча проглатывать импорт-ошибки опасно — бот мог
-    запуститься без половины функционала и об этом узнавали только в проде.
+    Ошибка любого расширения прерывает запуск, чтобы бот не работал с неполным набором команд.
     """
     logger.info("Загрузка когов команд...")
     cogs_dir = Path("./cogs")
@@ -290,18 +197,14 @@ def _install_shutdown_handlers(task: asyncio.Task[Any]) -> list[signal.Signals]:
 
 
 async def main() -> None:
-    """
-    Основная асинхронная функция для инициализации и запуска бота.
+    """Запускает бота и освобождает ресурсы даже при ошибке запуска или отмене задачи."""
+    log_path = setup_logging()
+    settings = get_settings()
+    if not settings.bot_token or settings.bot_token == "test_token_here":
+        logger.critical("Токен бота (BOT_TOKEN) не найден в .env! Запуск невозможен.")
+        raise SystemExit(1)
 
-    Выполняет следующие действия:
-    1. Инициализирует базу данных (Tortoise ORM)
-    2. Загружает кэш Dota API (теперь через ORM)
-    3. Загружает коги и обработчики
-    4. Запускает бота с токеном из конфигурации
-
-    Raises:
-        Exception: При ошибке запуска бота, ошибка логируется и программа завершается.
-    """
+    bot = MyBot(settings, log_path)
     database_initialized = False
     current_task = asyncio.current_task()
     installed_signals = _install_shutdown_handlers(current_task) if current_task else []
@@ -311,7 +214,7 @@ async def main() -> None:
         await initialize_database()
         database_initialized = True
         await prune_expired_cache()
-        await load_cogs()
+        await load_cogs(bot)
         await bot.start(settings.bot_token)
     except asyncio.CancelledError:
         logger.info("Основная задача остановлена по сигналу завершения")

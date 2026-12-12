@@ -1,53 +1,12 @@
-"""Единый PNG-дизайн серверных и личных wrapped-карточек."""
+"""Вёрстка серверных и личных карточек Wrapped."""
 
-from collections.abc import Callable
-from io import BytesIO
+from PIL import Image, ImageDraw, ImageOps
 
-from PIL import Image, ImageDraw, ImageOps, UnidentifiedImageError
+from .builder import PersonalWrapped, ServerWrapped
+from .monthly_render import INK, PAPER, WIDTH, _Canvas, _change, _fit, _Metric, _number, _valid
 
-from utils.wrapped.builder import (
-    PersonalWrapped,
-    ServerWrapped,
-)
-from utils.wrapped.monthly_render import (
-    _Canvas as _BaseCanvas,
-)
-from utils.wrapped.monthly_render import (
-    _change,
-    _fit,
-    _Metric,
-    _number,
-    _valid,
-)
-
-INK = "#101010"
-PAPER = "#FFFFFF"
 MUTED = "#A9A9A9"
 RED = "#FF424B"
-WHITE = "#FFFFFF"
-
-
-class _Canvas(_BaseCanvas):
-    """Холст в палитре wrapped."""
-
-    def __post_init__(self) -> None:
-        super().__post_init__()
-        self.image.paste(INK, (0, 0, 1200, self.height))
-
-    def text(
-        self,
-        x: int,
-        y: int,
-        text: str,
-        width: int,
-        size: int = 24,
-        color: str = PAPER,
-        bold: bool = False,
-        truncate: bool = False,
-        minimum: int = 20,
-        right: bool = False,
-    ) -> None:
-        super().text(x, y, text, width, size, color, bold, truncate, minimum, right)
 
 
 def _center(
@@ -76,9 +35,6 @@ def _avatar(
     avatars: dict[int, Image.Image],
 ) -> None:
     source = avatars.get(user_id) if user_id is not None else None
-    mask = Image.new("L", (size, size))
-    ImageDraw.Draw(mask).ellipse((0, 0, size - 1, size - 1), fill=255)
-    before = len(canvas.boxes)
     if source is None:
         canvas.draw.ellipse((x, y, x + size, y + size), fill="#3B3B3B")
         fitted, font = _fit(name[:1].upper() or "?", size - 10, size // 2, 14, True, True)
@@ -93,15 +49,17 @@ def _avatar(
             True,
             minimum=14,
         )
+        # В геометрии карточки учитываем весь аватар вместо прямоугольника инициала.
+        canvas.boxes.pop()
     else:
+        mask = Image.new("L", (size, size))
+        ImageDraw.Draw(mask).ellipse((0, 0, size - 1, size - 1), fill=255)
         tile = ImageOps.fit(source.convert("RGB"), (size, size), method=Image.Resampling.LANCZOS)
         canvas.image.paste(tile, (x, y), mask)
-    del canvas.boxes[before:]
     canvas.boxes.append((x, y, x + size, y + size))
 
 
 def _duration(seconds: int) -> str:
-    _valid(seconds)
     if 0 < seconds < 60:
         return "< 1 мин"
     hours, minutes = divmod(seconds // 60, 60)
@@ -110,7 +68,7 @@ def _duration(seconds: int) -> str:
     return f"{_number(hours)} ч" + (f" {minutes} мин" if minutes else "")
 
 
-def _value(value: int, time: bool) -> str:
+def _value(value: int, time: bool = False) -> str:
     _valid(value)
     return _duration(value) if time else _number(value)
 
@@ -119,10 +77,9 @@ def _header(
     canvas: _Canvas,
     year: int,
     personal: bool = False,
-    name: str = "",
     month: str | None = None,
 ) -> None:
-    canvas.draw.rectangle((0, 0, 1200, 309), fill=RED)
+    canvas.draw.rectangle((0, 0, WIDTH, 309), fill=RED)
     canvas.text(48, 32, "PD / WRAPPED", 410, 25, PAPER, True)
     if personal:
         _center(canvas, 48, 89, str(year), 1104, 162, PAPER, True)
@@ -142,18 +99,21 @@ def _header(
         canvas.text(48, 263, subtitle, 1104, 25, PAPER, True)
 
 
-def _metrics(
-    canvas: _Canvas, y: int, items: tuple[tuple[str, str, int, bool], ...], previous: dict[str, int]
-) -> int:
+type _Metrics = tuple[tuple[str, str, int, bool], ...]
+
+
+def _row_height(pair: _Metrics, previous: dict[str, int]) -> int:
+    return 264 if any(key in previous for key, *_ in pair) else 184
+
+
+def _metrics(canvas: _Canvas, y: int, items: _Metrics, previous: dict[str, int]) -> None:
     pair_y = y
-    for row in range(2):
-        pair = items[row * 2 : row * 2 + 2]
-        has_comparison = any(key in previous for key, _, _, _ in pair)
-        height = 264 if has_comparison else 184
+    for start in range(0, len(items), 2):
+        pair = items[start : start + 2]
+        height = _row_height(pair, previous)
         for col, (key, label, value, time) in enumerate(pair):
             x = 48 + col * 562
-            color = PAPER
-            canvas.draw.rectangle((x, pair_y, x + 542, pair_y + height), fill=color)
+            canvas.draw.rectangle((x, pair_y, x + 542, pair_y + height), fill=PAPER)
             canvas.text(x + 25, pair_y + 25, label.upper(), 492, 23, INK)
             canvas.text(x + 25, pair_y + 78, _value(value, time), 492, 70, INK, True)
             if key in previous:
@@ -170,11 +130,10 @@ def _metrics(
                     x + 25, pair_y + 220, "Было: " + _value(previous[key], time), 492, 21, INK
                 )
         pair_y += height + 20
-    return pair_y
 
 
-def _metrics_height(items: tuple[tuple[str, str, int, bool], ...], previous: dict[str, int]) -> int:
-    return sum(284 if any(row[0] in previous for row in items[i : i + 2]) else 204 for i in (0, 2))
+def _metrics_height(items: _Metrics, previous: dict[str, int]) -> int:
+    return sum(_row_height(items[i : i + 2], previous) + 20 for i in range(0, len(items), 2))
 
 
 def _ranking(
@@ -196,7 +155,6 @@ def _ranking(
     ranked = sorted(enumerate(rows), key=lambda row: row[1][1], reverse=True)[:5]
     maximum = max(value for _, (_, value) in ranked)
     for i, (original_index, (name, value)) in enumerate(ranked):
-        _valid(value)
         yy = y + 62 + i * 78
         caption = _value(value, time)
         _, font = _fit(caption, min(290, width // 2), 23, 18)
@@ -263,13 +221,13 @@ def _server(
         "По войсу",
         [(names.get(n.user_id, f"ID {n.user_id}"), n.value) for n in summary.top_voice],
         True,
-        WHITE,
+        PAPER,
         user_ids=[n.user_id for n in summary.top_voice],
         avatars=avatars,
     )
     canvas.draw.line((48, bottom_y - 28, 1152, bottom_y - 28), fill="#555555", width=2)
     _ranking(canvas, 48, bottom_y, "Игры" if monthly else "Игры года", summary.top_games, True, RED)
-    canvas.text(636, bottom_y, "Топ месяца" if monthly else "Топ года", 516, 30, WHITE, True)
+    canvas.text(636, bottom_y, "Топ месяца" if monthly else "Топ года", 516, 30, PAPER, True)
     if not summary.nominations:
         canvas.text(636, bottom_y + 62, "Нет записей за год", 516, 23, MUTED)
     for i, nomination in enumerate(summary.nominations[:4]):
@@ -278,7 +236,7 @@ def _server(
         name = names.get(nomination.user_id, f"ID {nomination.user_id}")
         _avatar(canvas, 636, yy + 29, 56, nomination.user_id, name, avatars)
         canvas.text(710, yy + 29, name, 442, 27, PAPER, True, truncate=True)
-        canvas.text(710, yy + 66, nomination.detail, 442, 20, WHITE, minimum=18, truncate=True)
+        canvas.text(710, yy + 66, nomination.detail, 442, 20, PAPER, minimum=18, truncate=True)
     return canvas
 
 
@@ -308,7 +266,7 @@ def _personal(
     ranks_y = metrics_y + _metrics_height(items, previous) + 32
     games_y = ranks_y + (202 if ranks else 0)
     canvas = _Canvas(games_y + 72 + max(1, min(5, len(summary.top_games))) * 78 + 38)
-    _header(canvas, year, True, name)
+    _header(canvas, year, personal=True)
     _avatar(canvas, 528, 342, 144, summary.user_id, name, avatars)
     _center(canvas, 48, 518, name, 1104, 67, PAPER, True)
     _metrics(canvas, metrics_y, items, previous)
@@ -319,44 +277,5 @@ def _personal(
             x = 48 + i * column_width
             _center(canvas, x, ranks_y + 56, f"#{rank}", column_width, 61, RED, True)
             _center(canvas, x, ranks_y + 132, label, column_width, 22, MUTED)
-    _ranking(canvas, 48, games_y, "Твои игры", summary.top_games, True, WHITE, width=1104)
+    _ranking(canvas, 48, games_y, "Твои игры", summary.top_games, True, PAPER, width=1104)
     return canvas
-
-
-def _decode_avatars(avatars: dict[int, bytes]) -> dict[int, Image.Image]:
-    result = {}
-    for user_id, raw in avatars.items():
-        try:
-            with Image.open(BytesIO(raw)) as source:
-                result[user_id] = ImageOps.exif_transpose(source).convert("RGB")
-        except (OSError, ValueError, UnidentifiedImageError, Image.DecompressionBombError):
-            # Неудачная загрузка аватара не должна отменять готовый отчёт.
-            continue
-    return result
-
-
-def _png(canvas: _Canvas) -> bytes:
-    output = BytesIO()
-    canvas.image.save(output, format="PNG", optimize=True)
-    return output.getvalue()
-
-
-def render_server(
-    summary: ServerWrapped,
-    names: Callable[[int], str],
-    avatars: dict[int, bytes] | None = None,
-) -> bytes:
-    """Рисует серверный wrapped, сопоставляя аватары по ID участников."""
-    ids = {row.user_id for row in [*summary.top_messages, *summary.top_voice]}
-    ids.update(n.user_id for n in summary.nominations if n.user_id is not None)
-    return _png(_server(summary, {uid: names(uid) for uid in ids}, _decode_avatars(avatars or {})))
-
-
-def render_personal(
-    summary: PersonalWrapped,
-    name: str,
-    avatar: bytes | None = None,
-) -> bytes:
-    """Рисует личный wrapped с центральным выравниванием профиля и мест."""
-    avatars = _decode_avatars({summary.user_id: avatar} if avatar else {})
-    return _png(_personal(summary, name, avatars))

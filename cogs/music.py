@@ -1,9 +1,4 @@
-"""Ког для управления музыкальным плеером на базе Lavalink + wavelink.
-
-Содержит hybrid-команды (slash + префикс) play/skip/stop/pause/resume/queue/
-nowplaying/remove/clear/loop/shuffle/volume/seek и слушатели событий wavelink
-для синхронизации now-playing сообщения с реальным состоянием воспроизведения.
-"""
+"""Управление плеером Lavalink и обновление панели по событиям Wavelink."""
 
 from __future__ import annotations
 
@@ -52,10 +47,6 @@ class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
         """Сохраняет ссылку на бота. Подключение к Lavalink происходит в :meth:`cog_load`."""
         self.bot: commands.Bot = bot
 
-    # ------------------------------------------------------------------
-    # Presentation
-    # ------------------------------------------------------------------
-
     async def _publish_now_playing(self, player: MusicPlayer) -> bool:
         """Отправляет или обновляет сообщение Components V2 "Сейчас играет"."""
         return await refresh_now_playing(player, create=True)
@@ -96,10 +87,6 @@ class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
         """Отправляет CV2-подтверждение добавления плейлиста."""
         await ctx.send(view=added_playlist_card(playlist, added, player))
 
-    # ------------------------------------------------------------------
-    # Lifecycle
-    # ------------------------------------------------------------------
-
     async def cog_load(self) -> None:
         """Запускает фоновое подключение к Lavalink-ноде.
 
@@ -123,10 +110,6 @@ class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
                 except Exception:  # pragma: no cover
                     pass
         await close_nodes()
-
-    # ------------------------------------------------------------------
-    # Wavelink event listeners
-    # ------------------------------------------------------------------
 
     @commands.Cog.listener()
     async def on_wavelink_node_ready(self, payload: wavelink.NodeReadyEventPayload) -> None:
@@ -152,8 +135,7 @@ class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
         player = payload.player
         if not isinstance(player, MusicPlayer):
             return
-        # Wavelink сам подхватит следующий трек из player.queue, мы только
-        # снимаем интерактив, если очередь пуста и нового трека не будет.
+        # Wavelink сам запускает следующий трек, поэтому панель закрываем только при простое.
         await finish_now_playing(
             player, "⏹️ Очередь закончилась", "Добавьте треки командой `/play`.", only_if_idle=True
         )
@@ -222,7 +204,7 @@ class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
         if not isinstance(vc, MusicPlayer) or vc.channel is None:
             return
         if before.channel != vc.channel and after.channel != vc.channel:
-            return  # событие не про канал бота
+            return
         humans = [m for m in vc.channel.members if not m.bot]
         if humans:
             return
@@ -231,10 +213,6 @@ class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
         await finish_now_playing(
             vc, "⏹️ Плеер отключён", "В голосовом канале никого не осталось. Начните с `/play`."
         )
-
-    # ------------------------------------------------------------------
-    # Helpers
-    # ------------------------------------------------------------------
 
     async def _ensure_player(
         self,
@@ -268,10 +246,7 @@ class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
                 await player.move_to(target_channel)
             return player
 
-        # Зомби-VoiceClient: на стороне discord.py остался устаревший клиент
-        # (не наш MusicPlayer — значит после краха предыдущей сессии). Discord
-        # не пускает в канал второй раз, пока первая сессия не закрыта явно,
-        # из-за чего connect() висит до ChannelTimeoutException на 30 секундах.
+        # Оставшийся после сбоя голосовой клиент мешает повторному подключению.
         if player is not None:
             logger.warning(
                 "Обнаружен зомби-VoiceClient (%s), принудительно дисконнектим",
@@ -309,11 +284,9 @@ class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
             await safe_send_error(ctx, "Не удалось подключиться к голосовому каналу.")
             return None
 
-        # Сохраняем текстовый канал, чтобы события могли слать сюда now-playing.
         if isinstance(ctx.channel, (discord.TextChannel, discord.Thread)):
             player.text_channel = ctx.channel
 
-        # Применяем настройки по умолчанию.
         settings = getattr(self.bot, "settings", None)
         if settings is None:
             from config import get_settings
@@ -322,8 +295,7 @@ class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
         default_vol = settings.music.lavalink.default_volume
         if player.volume != default_vol:
             await player.set_volume(default_vol)
-        # включаем рекомендации по умолчанию выключено: некоторые источники
-        # выдают шум; AutoPlay можно включать отдельной командой при желании.
+        # Режим partial продолжает очередь без автоматических рекомендаций.
         player.autoplay = wavelink.AutoPlayMode.partial
         return player
 
@@ -383,10 +355,6 @@ class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
             logger.warning("Трек добавлен, но подтверждение поиска не обновилось: %s", exc)
         return True
 
-    # ------------------------------------------------------------------
-    # Commands
-    # ------------------------------------------------------------------
-
     @commands.hybrid_command(
         name="play",
         description="Воспроизвести трек или плейлист по ссылке либо текстовому запросу.",
@@ -429,7 +397,6 @@ class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
             await safe_send_error(ctx, "Не удалось определить участника.")
             return
 
-        # Плейлист — добавляем все треки целиком.
         if isinstance(results, wavelink.Playlist):
             for track in results.tracks:
                 MusicPlayer.assign_requester(track, requester)
@@ -441,20 +408,17 @@ class MusicCog(commands.Cog, name="Music"):  # type: ignore[misc]
             await self._send_added_playlist(ctx, results, added, player)
             return
 
-        # URL на один трек — добавляем сразу первый результат.
         if is_url:
             track = results[0]
             position = await self._enqueue(player, track, requester)
             await self._send_added(ctx, track, position, player)
             return
 
-        # Текстовый поиск — показываем меню выбора.
         from config import get_settings
 
         limit = get_settings().music.lavalink.search_limit
         top_results = results[:limit]
         if len(top_results) == 1:
-            # Единственный результат — добавляем без меню.
             track = top_results[0]
             position = await self._enqueue(player, track, requester)
             await self._send_added(ctx, track, position, player)

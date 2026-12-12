@@ -1,13 +1,7 @@
-"""
-Модуль для управления привязками эмодзи к ролям Discord.
-
-Этот модуль предоставляет класс RoleReactionDataManager для работы с базой данных,
-хранящей информацию о привязках эмодзи к ролям для системы ролей по реакциям.
-Использует Tortoise ORM.
-"""
+"""Привязки эмодзи к ролям для панели выдачи ролей."""
 
 import logging
-from typing import Any, cast
+from typing import Any
 
 from .models import RoleReaction
 
@@ -15,9 +9,7 @@ logger = logging.getLogger("bot.utils.role_reaction_data_manager")
 
 
 class RoleReactionDataManager:
-    """
-    Управляет привязками эмодзи к ролям для системы ролей по реакциям с использованием Tortoise ORM.
-    """
+    """Хранит настройки панели и её привязки к ролям."""
 
     def __init__(self) -> None:
         """Инициализирует менеджер данных привязок эмодзи к ролям."""
@@ -26,21 +18,17 @@ class RoleReactionDataManager:
     async def get_message_info(
         self, guild_id: int, *, strict: bool = False
     ) -> tuple[int, int] | None:
-        """
-        Получает информацию о сообщении с реакциями для указанного сервера.
+        """Возвращает ID канала и сообщения с панелью ролей.
 
         Args:
             guild_id: ID сервера Discord.
             strict: Передавать ошибку БД вместо отсутствующего сообщения.
 
         Returns:
-            Кортеж (channel_id, message_id) или None, если сообщение не найдено
-            или произошла ошибка.
+            Пара (channel_id, message_id) или None, если панели нет либо ошибка подавлена.
         """
         try:
-            # Берем первую попавшуюся запись для этого сервера, так как предполагается,
-            # что сообщение одно на сервер (или логика подразумевает это).
-            # В оригинале было LIMIT 1.
+            # Все привязки сервера относятся к одной панели.
             reaction = await RoleReaction.filter(guild_id=guild_id).first()
             if reaction:
                 return reaction.channel_id, reaction.message_id
@@ -63,8 +51,7 @@ class RoleReactionDataManager:
         role_id: int,
         description: str,
     ) -> bool:
-        """
-        Добавляет новую привязку эмодзи к роли.
+        """Создаёт или обновляет привязку эмодзи к роли.
 
         Args:
             guild_id: ID сервера Discord.
@@ -78,8 +65,6 @@ class RoleReactionDataManager:
             True, если привязка добавлена успешно, False в случае ошибки.
         """
         try:
-            # update_or_create использует уникальные поля для поиска
-            # В модели RoleReaction unique_together = (("guild_id", "message_id", "emoji"),)
             await RoleReaction.update_or_create(
                 guild_id=guild_id,
                 message_id=message_id,
@@ -99,17 +84,7 @@ class RoleReactionDataManager:
             return False
 
     async def remove_role_reaction(self, guild_id: int, emoji: str) -> bool:
-        """
-        Удаляет привязку эмодзи к роли.
-
-        Args:
-            guild_id: ID сервера Discord.
-            emoji: Эмодзи, привязку которого нужно удалить.
-
-        Returns:
-            True, если привязка удалена успешно, False в случае ошибки
-            или если привязка не найдена.
-        """
+        """Удаляет привязку и возвращает False при её отсутствии или ошибке БД."""
         try:
             deleted_count = await RoleReaction.filter(guild_id=guild_id, emoji=emoji).delete()
             if deleted_count > 0:
@@ -125,17 +100,7 @@ class RoleReactionDataManager:
             return False
 
     async def get_all_role_reactions(self, guild_id: int) -> list[dict[str, Any]]:
-        """
-        Получает все привязки эмодзи к ролям для указанного сервера.
-
-        Args:
-            guild_id: ID сервера Discord.
-
-        Returns:
-            Список словарей с информацией о привязках. Каждый словарь содержит
-            ключи: 'channel_id', 'message_id', 'emoji', 'role_id', 'description'.
-            Возвращает пустой список в случае ошибки или если привязки не найдены.
-        """
+        """Возвращает все привязки сервера в порядке ID сообщения и эмодзи. При ошибке — []."""
         result = []
         try:
             reactions = await RoleReaction.filter(guild_id=guild_id).order_by("message_id", "emoji")
@@ -156,26 +121,3 @@ class RoleReactionDataManager:
                 f"Ошибка при получении привязок ролей для сервера {guild_id}: {e}", exc_info=True
             )
             return []
-
-    async def get_role_by_emoji(self, guild_id: int, emoji: str) -> int | None:
-        """
-        Получает ID роли, привязанной к указанному эмодзи на сервере.
-
-        Args:
-            guild_id: ID сервера Discord.
-            emoji: Эмодзи, для которого нужно найти привязанную роль.
-
-        Returns:
-            ID роли или None, если привязка не найдена или произошла ошибка.
-        """
-        try:
-            reaction = await RoleReaction.get_or_none(guild_id=guild_id, emoji=emoji)
-            if reaction:
-                return cast(int, reaction.role_id)
-            return None
-        except Exception as e:
-            logger.error(
-                f"Ошибка при получении роли для эмодзи {emoji} на сервере {guild_id}: {e}",
-                exc_info=True,
-            )
-            return None

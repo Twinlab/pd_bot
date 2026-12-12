@@ -1,4 +1,4 @@
-"""Утилиты для расширенного логирования."""
+"""Журналы запусков бота и маскирование секретов в сообщениях и исключениях."""
 
 import copy
 import json
@@ -17,15 +17,12 @@ import colorlog
 
 from utils.time_utils import MOSCOW_TZ
 
-# Настройка логгера для модуля
 logger = logging.getLogger("bot.utils.logging_utils")
 
-# Параметры ретеншена логов: каждый рестарт бота создаёт новый файл, поэтому
-# простой RotatingFileHandler здесь не подходит. Удаляем старые файлы при старте.
+# Каждый запуск создаёт отдельный файл, поэтому лимиты применяются ко всему каталогу.
 LOG_RETENTION_DAYS = 14
 LOG_RETENTION_MAX_FILES = 30
 
-# Имена файлов логов: "YYYY-MM-DD_HH-MM-SS.log".
 _LOG_FILENAME_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}\.log$")
 
 REDACTED = "[REDACTED]"
@@ -137,20 +134,11 @@ class RedactingColoredFormatter(colorlog.ColoredFormatter):
         return redact_secrets(super().format(_redacted_record(record)))
 
 
-# Класс для JSON-форматирования логов
 class JsonFormatter(logging.Formatter):
-    """Форматирует логи в JSON формате для удобного анализа."""
+    """Собирает запись журнала с контекстом и данными об исключении."""
 
     def format(self, record: logging.LogRecord) -> str:
-        """
-        Форматирует запись лога в JSON.
-
-        Args:
-            record: Запись лога.
-
-        Returns:
-            Строка в формате JSON.
-        """
+        """Возвращает JSON-строку с московским временем и скрытыми секретами."""
         log_data = {
             "timestamp": datetime.fromtimestamp(record.created, MOSCOW_TZ).isoformat(),
             "level": record.levelname,
@@ -161,11 +149,9 @@ class JsonFormatter(logging.Formatter):
             "line": record.lineno,
         }
 
-        # Добавляем контекст, если он есть
         if hasattr(record, "context") and record.context:
             log_data["context"] = redact_log_value(record.context)
 
-        # Добавляем информацию об исключении, если оно есть
         if record.exc_info and record.exc_info[0] is not None:
             log_data["exception"] = {
                 "type": record.exc_info[0].__name__,
@@ -183,15 +169,10 @@ def cleanup_old_logs(
     max_age_days: int = LOG_RETENTION_DAYS,
     max_files: int = LOG_RETENTION_MAX_FILES,
 ) -> int:
-    """Удаляет старые лог-файлы, чтобы они не заполняли диск.
+    """Удаляет журналы, превысившие лимит возраста или количества файлов.
 
-    Удаляются только файлы, у которых имя соответствует шаблону рестарт-логов
-    (`YYYY-MM-DD_HH-MM-SS.log`), чтобы случайно не зацепить чужие файлы и
-    симлинк `latest.log`.
-
-    Применяются два правила (любое из них достаточно для удаления):
-        - файл старше `max_age_days` (по mtime);
-        - файл выпал из топ-`max_files` самых свежих по mtime.
+    Учитываются только файлы вида ``YYYY-MM-DD_HH-MM-SS.log`` по времени изменения.
+    Ссылка ``latest.log`` и посторонние файлы остаются на месте.
 
     Args:
         log_dir: Директория с логами.
@@ -212,7 +193,6 @@ def cleanup_old_logs(
     if not candidates:
         return 0
 
-    # Сортируем по времени последней модификации, новые — первыми.
     candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
 
     cutoff_ts = time.time() - max_age_days * 86400
@@ -241,8 +221,7 @@ def setup_logging(
     enable_json_logs: bool = True,
     enable_console_logs: bool = True,
 ) -> Path:
-    """
-    Настраивает систему логирования с расширенными возможностями.
+    """Настраивает журнал текущего запуска и возвращает путь к нему.
 
     Args:
         log_dir: Директория для хранения логов.
@@ -250,23 +229,18 @@ def setup_logging(
         enable_json_logs: Включить JSON-логи.
         enable_console_logs: Включить вывод в консоль.
     """
-    # Создаем директорию для логов, если она не существует
     log_dir_path = Path(log_dir)
     log_dir_path.mkdir(exist_ok=True)
 
-    # Подчищаем старые лог-файлы, чтобы директория не разрасталась бесконечно.
-    # Делаем это до создания нового файла, чтобы не удалить только что созданный.
+    # Новый файл не должен участвовать в отборе старых журналов.
     try:
         cleanup_old_logs(log_dir_path)
     except Exception as exc:
-        # Не фейлим запуск из-за проблем с уборкой логов.
         logger.warning("Ошибка при очистке старых логов: %s", exc)
 
-    # Создаем уникальное имя файла для текущего запуска
     log_filename = datetime.now(MOSCOW_TZ).strftime("%Y-%m-%d_%H-%M-%S.log")
     log_path = log_dir_path / log_filename
 
-    # Создаем/обновляем симлинк на последний лог
     latest_symlink = log_dir_path / "latest.log"
     try:
         if latest_symlink.exists() or latest_symlink.is_symlink():
@@ -275,15 +249,12 @@ def setup_logging(
     except OSError as e:
         logger.error(f"Не удалось создать/обновить симлинк 'latest.log': {e}")
 
-    # Настраиваем корневой логгер
     root_logger = logging.getLogger()
     root_logger.setLevel(log_level)
 
-    # Очищаем существующие обработчики
     for handler in root_logger.handlers[:]:
         root_logger.removeHandler(handler)
 
-    # Добавляем обработчик для файла
     file_handler = logging.FileHandler(log_path, mode="a", encoding="utf-8")
 
     if enable_json_logs:
@@ -295,7 +266,6 @@ def setup_logging(
 
     root_logger.addHandler(file_handler)
 
-    # Добавляем обработчик для консоли, если нужно
     if enable_console_logs:
         console_handler = colorlog.StreamHandler()
         console_handler.setFormatter(
@@ -312,7 +282,6 @@ def setup_logging(
         )
         root_logger.addHandler(console_handler)
 
-    # Логируем информацию о запуске
     logger.info(f"Логирование настроено. Файл логов: {log_path}")
     logger.info(f"Версия Python: {sys.version}")
     logger.info(f"Операционная система: {os.name} {sys.platform}")

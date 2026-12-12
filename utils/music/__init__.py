@@ -1,10 +1,4 @@
-"""Музыкальный модуль на базе Lavalink v4 и wavelink 3.x.
-
-* :class:`MusicPlayer` — расширение ``wavelink.Player`` для нашего single-guild
-  контекста (вспомогательные поля и проверка прав).
-* :func:`setup_node` / :func:`close_nodes` — управление подключением к Lavalink.
-* Карточки Components V2 и View лежат рядом и используются ``cogs/music.py``.
-"""
+"""Плеер Wavelink, подключение к Lavalink и карточки управления музыкой."""
 
 from .config import logger
 from .embeds import (

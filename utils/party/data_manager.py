@@ -1,8 +1,4 @@
-"""Тонкий слой над Tortoise ORM для блок-листа команды /party.
-
-Хранит пользователей, которым админ запретил вызывать ``/party``. Управляется
-через слэш-команды ``/party_block`` и ``/party_unblock`` в коге Party.
-"""
+"""Хранение блокировок для команды /party."""
 
 import logging
 
@@ -12,7 +8,7 @@ logger = logging.getLogger("bot.utils.party_data_manager")
 
 
 class PartyDataManager:
-    """CRUD-обёртка для модели :class:`PartyBlock`."""
+    """Управляет запретами на создание сборов."""
 
     async def add_block(self, user_id: int, blocked_by: int, reason: str | None = None) -> bool:
         """Добавляет (или обновляет) блокировку пользователя.

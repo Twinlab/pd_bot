@@ -1,18 +1,8 @@
-"""View'ы и модалка модуля сбора пати (Components V2).
+"""Форма, предпросмотр сбора и кнопки в личных приглашениях.
 
-* :class:`PartyView` — карточка сбора + кнопки «Готов» / «Не готов» в DM
-  (фаза сбора). Контент и кнопки живут в одном ``LayoutView``.
-* :class:`PartyConfirmView` — карточка + кнопка «Подтверждаю» в DM (фаза чека).
-* :class:`PartySetupModal` — единая модалка ``/party`` (Modal v2): роль + день +
-  время по Москве + состав + комментарий.
-* :class:`PartyPublishView` — превью сбора с кнопками «Опубликовать / Изменить /
-  Отмена» (CV2).
-
-Каждое DM-сообщение получает свой экземпляр view: timeout привязан к
-``deadline`` пати. Финализатор явно снимает кнопки с сообщений.
-
-Кулдаун между нажатиями (любых кнопок) в фазе сбора — на одного пользователя
-в рамках одного пати. Значение берётся из ``settings.party.button_cooldown_seconds``.
+У каждого приглашения свой экземпляр представления. Время действия кнопок
+зависит от времени начала игры, а ограничение частоты нажатий действует
+для конкретного участника в пределах одного сбора.
 """
 
 from __future__ import annotations
@@ -38,13 +28,13 @@ logger = logging.getLogger("bot.utils.party_views")
 
 
 def _remaining_timeout(party: Party) -> float:
-    """Сколько секунд осталось до закрытия сбора (минимум 1с)."""
+    """Возвращает число секунд до закрытия сбора, но не меньше одной."""
     remaining = (party.deadline - datetime.now(UTC)).total_seconds()
     return max(1.0, remaining)
 
 
 def _notice_view(text: str) -> discord.ui.LayoutView:
-    """Минимальный CV2-вью с одной строкой (служебные «Создаю сбор…» / «Отменено»)."""
+    """Собирает однострочное уведомление о состоянии публикации."""
     view: discord.ui.LayoutView = discord.ui.LayoutView(timeout=None)
     container: discord.ui.Container = discord.ui.Container(accent_colour=colors.NEUTRAL)
     container.add_item(discord.ui.TextDisplay(text))
@@ -99,7 +89,7 @@ class PartyView(_PartyStateView):
         self.add_item(container)
 
     async def _check_cooldown(self, interaction: discord.Interaction) -> bool:
-        """True если можно жать; иначе шлёт ephemeral-сообщение и False."""
+        """Проверяет доступность сбора и отмечает время разрешённого нажатия."""
         self.cog.ensure_available(self.party_id)
         party = self.cog.manager.get(self.party_id)
         if party is None or party.finalized or party.deadline <= datetime.now(UTC):
@@ -124,7 +114,7 @@ class PartyView(_PartyStateView):
         return True
 
     async def handle_ready(self, interaction: discord.Interaction) -> None:
-        """Кнопка «Готов» — переносит юзера в joined."""
+        """Записывает участника в сбор и обновляет приглашения."""
         async with self.cog._state_lock:
             if not await self._check_cooldown(interaction):
                 return
@@ -136,7 +126,7 @@ class PartyView(_PartyStateView):
             await self.cog._maybe_start_ready_check(updated)
 
     async def handle_decline(self, interaction: discord.Interaction) -> None:
-        """Кнопка «Не готов» — переносит в declined."""
+        """Отмечает отказ от участия и обновляет приглашения."""
         async with self.cog._state_lock:
             if not await self._check_cooldown(interaction):
                 return
@@ -147,14 +137,14 @@ class PartyView(_PartyStateView):
             await self.cog._refresh_all_embeds(updated)
 
     async def on_timeout(self) -> None:
-        """По таймауту гасим кнопки на view; карточку обновит финализатор."""
+        """Отключает кнопки до обновления сообщения при закрытии сбора."""
         for child in self.walk_children():
             if isinstance(child, discord.ui.Button):
                 child.disabled = True
 
 
 class _ConfirmRow(discord.ui.ActionRow["PartyConfirmView"]):
-    """Ряд DM-кнопки фазы чека: «Подтверждаю»."""
+    """Кнопка подтверждения места в основном составе."""
 
     @discord.ui.button(label="Подтверждаю", style=discord.ButtonStyle.success, emoji="🟢")
     async def confirm(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
@@ -162,7 +152,7 @@ class _ConfirmRow(discord.ui.ActionRow["PartyConfirmView"]):
 
 
 class PartyConfirmView(_PartyStateView):
-    """CV2-карточка + кнопка «Подтверждаю» в DM для фазы чека готовности."""
+    """Личное приглашение подтвердить место в основном составе."""
 
     def __init__(self, *, cog: PartyCog, party: Party) -> None:
         super().__init__(cog=cog, timeout=_remaining_timeout(party))
@@ -172,7 +162,7 @@ class PartyConfirmView(_PartyStateView):
         self.add_item(container)
 
     async def handle_confirm(self, interaction: discord.Interaction) -> None:
-        """Кнопка «Подтверждаю» — закрепляет юзера в основном составе."""
+        """Принимает подтверждение до истечения отведённого времени."""
         async with self.cog._state_lock:
             self.cog.ensure_available(self.party_id)
             party = self.cog.manager.get(self.party_id)
@@ -203,7 +193,7 @@ class PartyConfirmView(_PartyStateView):
 
 @dataclass(slots=True)
 class _PartyDraft:
-    """Снимок параметров сбора между сабмитом модалки и публикацией."""
+    """Параметры сбора между отправкой формы и публикацией."""
 
     role_id: int
     starts_at: datetime
@@ -383,7 +373,7 @@ class _PublishRow(discord.ui.ActionRow["PartyPublishView"]):
 
 
 class PartyPublishView(_PartyStateView):
-    """Превью сбора (CV2): опубликовать / изменить (переоткрыть модалку) / отмена."""
+    """Предпросмотр сбора с возможностью изменить, опубликовать или отменить его."""
 
     def __init__(
         self,
@@ -497,7 +487,7 @@ class PartyPublishView(_PartyStateView):
             self._cog._publishing_users.discard(user_id)
 
     async def handle_edit(self, interaction: discord.Interaction) -> None:
-        """Переоткрывает модалку с уже заполненными значениями."""
+        """Открывает форму с ранее введёнными значениями."""
         await interaction.response.send_modal(
             PartySetupModal(
                 cog=self._cog,

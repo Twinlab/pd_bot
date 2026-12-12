@@ -1,6 +1,5 @@
 """Тесты для модуля cs_api (FACEIT Data API клиент)."""
 
-import gc
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -10,12 +9,11 @@ from utils.cs_api import (
     FaceitNonRetryable,
     FaceitNotFound,
     FaceitRateLimited,
-    _get_inflight_lock,
-    _parse_retry_after,
     close_session,
     faceit_get,
     faceit_get_with_retry,
 )
+from utils.game_api import GameApiClient
 
 
 def _make_session(response: MagicMock) -> MagicMock:
@@ -33,28 +31,8 @@ class TestFaceitGet:
     """Тесты функции faceit_get."""
 
     @pytest.fixture(autouse=True)
-    def reset_session(self):
-        """Сбрасывает модульную сессию и Lock между тестами."""
-        cs_api_module._session = None
-        cs_api_module._session_lock = None
-        cs_api_module._inflight_locks.clear()
-        cs_api_module._inflight_locks_mutex = None
-        yield
-        cs_api_module._session = None
-        cs_api_module._session_lock = None
-        cs_api_module._inflight_locks.clear()
-        cs_api_module._inflight_locks_mutex = None
-
-    @pytest.mark.asyncio
-    async def test_inflight_locks_do_not_accumulate_cache_keys(self):
-        """Завершённые single-flight запросы не оставляют ключи навсегда."""
-        lock = await _get_inflight_lock("player:123")
-        assert "player:123" in cs_api_module._inflight_locks
-
-        del lock
-        gc.collect()
-
-        assert "player:123" not in cs_api_module._inflight_locks
+    def isolated_client(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(cs_api_module, "_client", GameApiClient(cs_api_module.logger))
 
     @pytest.mark.asyncio
     async def test_success(self):
@@ -64,7 +42,7 @@ class TestFaceitGet:
         response.json.return_value = {"player_id": "abc"}
         session = _make_session(response)
 
-        with patch("utils.cs_api.aiohttp.ClientSession", return_value=session):
+        with patch("utils.game_api.aiohttp.ClientSession", return_value=session):
             result = await faceit_get("/players", "key")
             assert result == {"player_id": "abc"}
 
@@ -72,7 +50,7 @@ class TestFaceitGet:
     async def test_empty_cached_response_is_a_cache_hit(self):
         """Пустой валидный JSON не вызывает повторный FACEIT-запрос."""
         with (
-            patch("utils.cs_api.get_cached_response", new=AsyncMock(return_value={})),
+            patch("utils.game_api.get_cached_response", new=AsyncMock(return_value={})),
             patch("utils.cs_api._do_faceit_get", new=AsyncMock()) as mock_get,
         ):
             result = await faceit_get("/players", "key", cache_key="empty")
@@ -88,7 +66,7 @@ class TestFaceitGet:
         response.headers = {"Retry-After": "7"}
         session = _make_session(response)
 
-        with patch("utils.cs_api.aiohttp.ClientSession", return_value=session):
+        with patch("utils.game_api.aiohttp.ClientSession", return_value=session):
             with pytest.raises(FaceitRateLimited) as exc_info:
                 await faceit_get("/players", "key")
             assert exc_info.value.retry_after == 7.0
@@ -101,7 +79,7 @@ class TestFaceitGet:
         response.headers = {}
         session = _make_session(response)
 
-        with patch("utils.cs_api.aiohttp.ClientSession", return_value=session):
+        with patch("utils.game_api.aiohttp.ClientSession", return_value=session):
             with pytest.raises(FaceitNotFound):
                 await faceit_get("/players/missing", "key")
 
@@ -114,7 +92,7 @@ class TestFaceitGet:
         response.text.return_value = "Unauthorized"
         session = _make_session(response)
 
-        with patch("utils.cs_api.aiohttp.ClientSession", return_value=session):
+        with patch("utils.game_api.aiohttp.ClientSession", return_value=session):
             with pytest.raises(FaceitNonRetryable):
                 await faceit_get("/players", "key")
 
@@ -126,7 +104,7 @@ class TestFaceitGet:
         response.headers = {}
         session = _make_session(response)
 
-        with patch("utils.cs_api.aiohttp.ClientSession", return_value=session):
+        with patch("utils.game_api.aiohttp.ClientSession", return_value=session):
             result = await faceit_get("/players", "key")
             assert result is None
 
@@ -136,12 +114,12 @@ class TestFaceitGet:
         session = MagicMock()
         session.closed = False
         session.close = AsyncMock()
-        cs_api_module._session = session
+        cs_api_module._client._session = session
 
         await close_session()
 
         session.close.assert_called_once()
-        assert cs_api_module._session is None
+        assert cs_api_module._client._session is None
 
 
 class TestFaceitGetWithRetry:
@@ -160,7 +138,7 @@ class TestFaceitGetWithRetry:
         """None (transient) → повтор, затем успех."""
         with (
             patch("utils.cs_api.faceit_get", new_callable=AsyncMock) as mock_get,
-            patch("utils.cs_api.asyncio.sleep", new_callable=AsyncMock),
+            patch("utils.game_api.asyncio.sleep", new_callable=AsyncMock),
         ):
             mock_get.side_effect = [None, {"ok": True}]
             result = await faceit_get_with_retry("/players", "key")
@@ -172,7 +150,7 @@ class TestFaceitGetWithRetry:
         """429 → ждём Retry-After и повторяем."""
         with (
             patch("utils.cs_api.faceit_get", new_callable=AsyncMock) as mock_get,
-            patch("utils.cs_api.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+            patch("utils.game_api.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
         ):
             mock_get.side_effect = [FaceitRateLimited(2.0), {"ok": True}]
             result = await faceit_get_with_retry("/players", "key")
@@ -187,22 +165,3 @@ class TestFaceitGetWithRetry:
             result = await faceit_get_with_retry("/players", "key", max_retries=5)
             assert result is None
             assert mock_get.call_count == 1
-
-
-class TestParseRetryAfter:
-    """Тесты для парсера Retry-After."""
-
-    def test_default_when_missing(self):
-        assert _parse_retry_after(None) == 5.0
-
-    def test_default_when_invalid(self):
-        assert _parse_retry_after("soon") == 5.0
-
-    def test_parses_integer(self):
-        assert _parse_retry_after("12") == 12.0
-
-    def test_clamps_to_max(self):
-        assert _parse_retry_after("9999") == 60.0
-
-    def test_clamps_negative_to_zero(self):
-        assert _parse_retry_after("-5") == 0.0

@@ -5,14 +5,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from cogs.cs_lastmatch import CsLastMatchCog
+from utils.profile_accounts_data_manager import ProfileAccountsDataManager
 
 
 @pytest.fixture
 def mock_links_manager():
     """Создаёт мок менеджера CS-привязок."""
-    manager = MagicMock()
-    manager.get_links = AsyncMock()
-    return manager
+    return MagicMock(spec=ProfileAccountsDataManager)
 
 
 @pytest.fixture
@@ -44,12 +43,12 @@ class TestCsLastMatch:
         mock_context.author.id = 1
         mock_context.defer = AsyncMock()
         links = [MagicMock()]
-        mock_links_manager.get_links.return_value = links
+        mock_links_manager.get_faceit_links.return_value = links
 
         with patch("cogs.cs_lastmatch.handle_cs_lastmatch", new_callable=AsyncMock) as mock_handle:
             await cs_lastmatch_cog.cslastmatch.callback(cs_lastmatch_cog, mock_context)
 
-        mock_links_manager.get_links.assert_awaited_once_with(1)
+        mock_links_manager.get_faceit_links.assert_awaited_once_with(1)
         mock_context.defer.assert_awaited_once()
         mock_handle.assert_awaited_once_with(mock_context, links, None)
 
@@ -59,19 +58,19 @@ class TestCsLastMatch:
     ):
         mock_context.defer = AsyncMock()
         links = [MagicMock()]
-        mock_links_manager.get_links.return_value = links
+        mock_links_manager.get_faceit_links.return_value = links
 
         with patch("cogs.cs_lastmatch.handle_cs_lastmatch", new_callable=AsyncMock) as mock_handle:
             await cs_lastmatch_cog.cslastmatch.callback(cs_lastmatch_cog, mock_context, mock_member)
 
-        mock_links_manager.get_links.assert_awaited_once_with(mock_member.id)
+        mock_links_manager.get_faceit_links.assert_awaited_once_with(mock_member.id)
         mock_handle.assert_awaited_once_with(mock_context, links, mock_member)
 
     @pytest.mark.asyncio
     async def test_manager_error(self, cs_lastmatch_cog, mock_context, mock_links_manager):
         mock_context.author.id = 1
         mock_context.defer = AsyncMock()
-        mock_links_manager.get_links.side_effect = RuntimeError("db down")
+        mock_links_manager.get_faceit_links.side_effect = RuntimeError("db down")
 
         with (
             patch("cogs.cs_lastmatch.handle_cs_lastmatch", new_callable=AsyncMock) as mock_handle,

@@ -22,9 +22,3 @@ class ConstantsResponse(BaseModel):
     """Обертка constants в ответе API."""
 
     constants: ItemResponse
-
-
-class StratzResponse(BaseModel):
-    """Корневой ответ API Stratz."""
-
-    data: ConstantsResponse | None = None

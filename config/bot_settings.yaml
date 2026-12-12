@@ -20,13 +20,10 @@ timeouts:
   activity_periodic_save: 300
   log_check_interval: 5
   purge_rate_limit: 10
-  giveaway_min_duration: 10
-  giveaway_max_duration: 604800
   admin_purge_threshold: 10
   admin_purge_delete_after: 5
   admin_restart_delay: 0.5
   old_message_delete_delay: 0.5
-  update_restart_delay: 1
 
 limits:
   max_message_length: 1990
@@ -34,9 +31,7 @@ limits:
   purge_min_count: 1
   links_max_per_user: 5
   activity_items_per_page: 10
-  giveaway_participants_chunk: 1900
   twitch_streamers_chunk: 900
-  update_output_max_length: 1900
   logging_buffer_overhead: 10
   discord_api_days_limit: 14
   history_multiplier: 2
@@ -111,12 +106,6 @@ music:
   voice:
     connection_timeout: 30.0
     inactive_timeout: 300   # Сколько секунд бот ждёт без музыки перед автодисконнектом
-
-giveaway:
-  min_duration: 10
-  max_duration: 604800
-  max_description_length: 4000
-  participation_emoji: "🎉"
 
 twitch:
   check_interval: 180
@@ -193,8 +182,6 @@ fun:
       - ".png"
       - ".gif"
       - ".webp"
-    view_timeout: 300  # 5 минут
-    max_folders_in_select: 25  # Discord лимит для select options
     generated_path: "data/quotes"
     max_total_bytes: 268435456  # 256 МиБ; старая коллекция assets/quotes отдельно
     max_card_bytes: 262144
@@ -261,10 +248,6 @@ top_reactions:
   ignore_self_reactions: true  # Не учитывать реакции автора на собственное сообщение
   ignore_bots: true            # Не учитывать ботов (ни как авторов, ни как реакторов)
   ignored_message_ids: []      # Ручной чёрный список id сообщений (через `-` по одному на строку)
-
-
-update:
-  restart_command: "systemctl --user restart discord-bot.service"
 
 reactions:
   user_reactions:

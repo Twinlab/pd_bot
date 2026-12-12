@@ -1,12 +1,7 @@
-"""In-memory state-менеджер активных пати.
+"""Состояние активных сборов и порядок перехода из резерва в основной состав.
 
-Хранит структуру :class:`Party` для каждого активного сбора. Никаких I/O —
-модуль чистый, что упрощает unit-тестирование без Discord/БД.
-
-Жизненный цикл: фаза ``COLLECTING`` (нажимают «Готов» / «Не готов» в DM) →
-при заполнении основного состава ``READY_CHECK`` (каждый из основы ещё раз
-жмёт «Подтверждаю»; кто не успел за окно — выбывает, его слот занимает
-первый из начинки) → финализация через :meth:`PartyManager.cancel`.
+Сборы на выбранное время остаются открытыми до начала игры. Для старых
+сохранённых сборов с досрочным завершением поддерживается проверка готовности.
 """
 
 from __future__ import annotations
@@ -31,16 +26,14 @@ class PartyPhase(enum.Enum):
 
 @dataclass
 class ReadyCheckTick:
-    """Результат одного прохода чек-таймера (:meth:`PartyManager.tick_ready_check`).
+    """Изменения состава за один шаг проверки готовности.
 
     Attributes:
-        changed: Состояние реально изменилось — нужно перерисовать embed.
-        promoted: ID юзеров, которым в этот проход открылось окно подтверждения
-            (первый раз в основе — им шлём DM-нудж).
-        dropped: ID юзеров, выбывших из основы по таймауту подтверждения.
-        finished: ``None`` — чек продолжается; ``"success"`` — состав полностью
-            подтверждён; ``"partial"`` — больше некем заполнять, пора закрывать
-            частичным составом.
+        changed: Нужно ли обновить карточку.
+        promoted: Участники, которым пора отправить запрос подтверждения.
+        dropped: Участники, не подтвердившие участие в срок.
+        finished: ``success`` для полного состава, ``partial`` при исчерпанном резерве
+            или ``None``, пока проверка продолжается.
     """
 
     changed: bool = False
@@ -51,36 +44,14 @@ class ReadyCheckTick:
 
 @dataclass
 class Party:
-    """Состояние одного активного сбора пати.
+    """Состояние сбора с момента публикации до закрытия.
 
-    Attributes:
-        id: Уникальный идентификатор сбора (UUID4 hex).
-        guild_id: Сервер, на котором запущен сбор.
-        channel_id: Канал, где висит публичный embed.
-        public_message_id: ID публичного embed-сообщения.
-        role_id: Роль, по которой шла DM-рассылка.
-        initiator_id: Discord ID инициатора (он же первый в готовых).
-        count: Сколько человек требуется в основной состав (включая инициатора).
-        comment: Комментарий, переданный в команду /party.
-        created_at: Момент создания пати.
-        deadline: Момент, в который сбор должен закрыться.
-        image_url: Ссылка на картинку-вложение (или None).
-        finish_when_full: Запускать ли подтверждение и закрывать сбор досрочно
-            после заполнения основного состава.
-        joined_order: ID юзеров в порядке нажатия «Готов» (FIFO для ready/bench).
-        declined_order: ID юзеров, нажавших «Не готов».
-        dm_messages: ``user_id -> discord.Message`` — DM-сообщение каждого
-            юзера (нужно, чтобы синхронно обновлять embed во всех личках).
-        last_press: ``user_id -> момент последнего нажатия`` — для кулдауна
-            между нажатиями кнопок.
-        phase: Текущая фаза (:class:`PartyPhase`).
-        confirmed: ID юзеров, подтвердивших готовность в фазе ``READY_CHECK``.
-        confirm_deadlines: ``user_id -> дедлайн подтверждения`` для тех, кто
-            сейчас в основе и ещё не подтвердил.
-        not_confirmed: ID юзеров, выбывших из основы из-за неподтверждения.
-        ready_check_started: Был ли вообще запущен чек готовности (влияет на
-            то, по какому списку пинговать в финале).
-        finalized: Флаг, что таймер уже сработал и пати закрыт.
+    Первые ``count`` участников из ``joined_order`` составляют основу, остальные
+    попадают в резерв. Инициатор занимает первое место при создании сбора.
+
+    ``dm_messages`` хранит объекты Discord для обновления приглашений, а
+    ``dm_message_ids`` — пары ID канала и сообщения для восстановления после перезапуска.
+    Флаги попыток уведомления и напоминания защищают от повторных отправок.
     """
 
     id: str
@@ -111,40 +82,37 @@ class Party:
 
     @property
     def ready(self) -> list[int]:
-        """ID юзеров в основном составе (первые ``count`` в FIFO)."""
+        """Основной состав в порядке записи."""
         return self.joined_order[: self.count]
 
     @property
     def bench(self) -> list[int]:
-        """ID юзеров в начинке (всё, что выше ``count``)."""
+        """Резерв в порядке записи."""
         return self.joined_order[self.count :]
 
     @property
     def declined(self) -> list[int]:
-        """ID юзеров, отказавшихся."""
+        """Участники, отказавшиеся от приглашения."""
         return list(self.declined_order)
 
     @property
     def pending_confirm(self) -> list[int]:
-        """ID юзеров из основы, ждущих подтверждения (в порядке очереди)."""
+        """Участники основного состава, от которых ещё ждём подтверждения."""
         return [uid for uid in self.ready if uid in self.confirm_deadlines]
 
     def is_candidate(self, user_id: int) -> bool:
-        """True, если юзер сейчас в основе и от него ждут подтверждения."""
+        """Проверяет, ожидается ли подтверждение от участника основного состава."""
         return user_id in self.ready and user_id in self.confirm_deadlines
 
 
 class PartyManager:
-    """Коллекция активных пати с лукапом по id.
+    """Хранит активные сборы по ID.
 
-    Все мутирующие операции идут под общим :class:`asyncio.Lock`, чтобы
-    быстрая серия кликов не перемешала очереди ``joined_order`` /
-    ``confirmed`` / ``confirm_deadlines``.
+    Общая блокировка защищает порядок записи и подтверждения при одновременных нажатиях.
     """
 
     def __init__(self) -> None:
         self._active: dict[str, Party] = {}
-        # Лениво — на момент __init__ event loop может ещё не существовать.
         self._lock: asyncio.Lock | None = None
 
     def _get_lock(self) -> asyncio.Lock:
@@ -167,7 +135,7 @@ class PartyManager:
         image_url: str | None = None,
         finish_when_full: bool = False,
     ) -> Party:
-        """Создаёт новую :class:`Party`. Инициатор сразу в ``joined_order``."""
+        """Создаёт сбор и записывает инициатора первым."""
         party = Party(
             id=uuid.uuid4().hex,
             guild_id=guild_id,
@@ -187,12 +155,9 @@ class PartyManager:
         return party
 
     async def mark_ready(self, party_id: str, user_id: int) -> Party | None:
-        """Юзер нажал «Готов».
+        """Записывает участника в конец очереди и снимает прежний отказ.
 
-        Возвращает :class:`Party` если состояние реально изменилось (надо
-        перерисовать embed), иначе ``None`` (пати не найден, закрыт или юзер
-        уже готов). Работает и в фазе чека: новый «Готов» уходит в начинку —
-        резерв, из которого добирают слоты выбывших.
+        Возвращает изменённый сбор или ``None``, если обновлять карточку не нужно.
         """
         async with self._get_lock():
             party = self._active.get(party_id)
@@ -203,7 +168,7 @@ class PartyManager:
             already_ready = user_id in party.joined_order
 
             if already_ready and not was_declined:
-                return None  # ничего не поменялось
+                return None
 
             if was_declined:
                 party.declined_order.remove(user_id)
@@ -212,11 +177,9 @@ class PartyManager:
             return party
 
     async def mark_declined(self, party_id: str, user_id: int) -> Party | None:
-        """Юзер нажал «Не готов».
+        """Снимает участника с записи и отменяет его подтверждение.
 
-        Работает в любой фазе: если юзер успел попасть в основу/подтверждённых,
-        его оттуда убираем (на следующем проходе чека слот заполнит начинка).
-        Инициатор отказаться не может.
+        Инициатор не может отказаться от участия в собственном сборе.
         """
         async with self._get_lock():
             party = self._active.get(party_id)
@@ -243,11 +206,10 @@ class PartyManager:
     async def start_ready_check(
         self, party_id: str, *, now: datetime, window: timedelta
     ) -> Party | None:
-        """Переводит сбор в фазу ``READY_CHECK``.
+        """Начинает проверку готовности заполненного состава при досрочном завершении.
 
-        Инициатор подтверждён автоматически; остальным из основы открывается
-        личное окно подтверждения ``now + window``. Возвращает ``None``, если
-        пати недоступен, уже в чеке или основа ещё не набрана.
+        Инициатор подтверждён сразу. Остальным даётся время до ``now + window``.
+        Возвращает ``None``, если проверку нельзя начать.
         """
         async with self._get_lock():
             party = self._active.get(party_id)
@@ -270,11 +232,7 @@ class PartyManager:
             return party
 
     async def confirm(self, party_id: str, user_id: int) -> Party | None:
-        """Юзер нажал «Подтверждаю» в фазе чека.
-
-        Возвращает :class:`Party` при реальном изменении, иначе ``None``
-        (не в чеке, не кандидат или уже подтвердил).
-        """
+        """Фиксирует подтверждение участника основы и возвращает сбор только при изменении."""
         async with self._get_lock():
             party = self._active.get(party_id)
             if party is None or party.finalized:
@@ -291,16 +249,10 @@ class PartyManager:
     async def tick_ready_check(
         self, party_id: str, *, now: datetime, window: timedelta
     ) -> ReadyCheckTick:
-        """Один проход чек-таймера: гасит просроченных, поднимает начинку.
+        """Освобождает места по истечении срока и приглашает участников из резерва.
 
-        Алгоритм под общим локом:
-
-        1. Если уже набралось ``count`` подтверждений — ``finished="success"``.
-        2. Просроченные кандидаты выбывают из основы в ``not_confirmed``.
-        3. Освободившиеся слоты основы (из начинки) получают новое окно.
-        4. Если подтверждений хватает — ``finished="success"``.
-        5. Если открытых окон не осталось, а состав не полон — заполнять некем,
-           ``finished="partial"``.
+        Каждый новый участник основы получает полное окно подтверждения.
+        Проверка заканчивается при заполнении состава или исчерпании кандидатов.
         """
         async with self._get_lock():
             party = self._active.get(party_id)
@@ -328,7 +280,6 @@ class PartyManager:
                 return ReadyCheckTick(changed=True, dropped=dropped, finished="success")
 
             if not party.confirm_deadlines and len(party.confirmed) < party.count:
-                # Все, кого ждали, разрешились, а слоты заполнять некем.
                 return ReadyCheckTick(changed=True, dropped=dropped, finished="partial")
 
             return ReadyCheckTick(
@@ -336,7 +287,7 @@ class PartyManager:
             )
 
     async def cancel(self, party_id: str) -> Party | None:
-        """Удаляет пати из активных и помечает финализированным (атомарно)."""
+        """Закрывает сбор и удаляет его из списка активных под одной блокировкой."""
         async with self._get_lock():
             party = self._active.pop(party_id, None)
             if party is None:
@@ -345,7 +296,7 @@ class PartyManager:
             return party
 
     def get(self, party_id: str) -> Party | None:
-        """Достаёт пати по идентификатору (read-only, lock не нужен)."""
+        """Возвращает активный сбор по ID."""
         return self._active.get(party_id)
 
     def list_for_initiator(self, initiator_id: int) -> list[Party]:
@@ -353,7 +304,7 @@ class PartyManager:
         return [p for p in self._active.values() if p.initiator_id == initiator_id]
 
     def all_active(self) -> list[Party]:
-        """Снимок всех активных пати (для cog_unload)."""
+        """Возвращает список активных сборов."""
         return list(self._active.values())
 
     def restore(self, parties: list[Party]) -> None:

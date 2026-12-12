@@ -1,13 +1,4 @@
-"""Ког для просмотра информации о последних матчах Dota 2.
-
-Этот модуль предоставляет команду для получения и отображения информации
-о последних матчах Dota 2 для пользователей Discord. Функциональность включает:
-- Получение данных о последнем матче через Steam API
-- Отображение статистики матча в виде эмбеда Discord
-- Поддержку просмотра статистики как для себя, так и для других пользователей
-
-Для работы требуется привязка аккаунта во вкладке «Аккаунты» команды /profile.
-"""
+"""Карточка последнего матча Dota 2 по данным STRATZ для привязанных Steam ID."""
 
 import logging
 
@@ -17,7 +8,7 @@ from discord.ext import commands
 
 from utils.dota_match_utils import handle_lastmatch
 from utils.error_handler import command_error_handler, safe_send_error
-from utils.links_data_manager import LinksDataManager
+from utils.profile_accounts_data_manager import ProfileAccountsDataManager
 
 logger = logging.getLogger("bot.cogs.lastmatch")
 
@@ -32,7 +23,7 @@ class LastMatchCog(commands.Cog):
             bot: Экземпляр бота discord.ext.commands.Bot.
         """
         self.bot: commands.Bot = bot
-        self.links_manager = LinksDataManager()
+        self.links_manager = ProfileAccountsDataManager()
 
     async def send_last_match(
         self,
@@ -42,13 +33,13 @@ class LastMatchCog(commands.Cog):
         """Загружает привязки и отправляет карточку последнего матча."""
         target_user = member if member else ctx.author
         try:
-            user_links_list = await self.links_manager.get_links(target_user.id)
+            dota_ids = await self.links_manager.get_dota_ids(target_user.id)
         except Exception as e:
             await safe_send_error(ctx, "Ошибка при получении привязанных аккаунтов.")
-            logger.error(f"Ошибка при вызове links_manager.get_links: {e}", exc_info=True)
+            logger.error(f"Ошибка при вызове links_manager.get_dota_ids: {e}", exc_info=True)
             return
 
-        await handle_lastmatch(ctx, user_links_list, member)
+        await handle_lastmatch(ctx, dota_ids, member)
 
     @commands.hybrid_command(description="Показать информацию о последнем матче Dota 2")
     @app_commands.describe(member="Чей матч показать (по умолчанию — твой)")

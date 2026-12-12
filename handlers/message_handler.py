@@ -1,4 +1,4 @@
-"""Ког для обработки входящих сообщений пользователей и их маршрутизации."""
+"""Учёт сообщений участников и случайные ответы бота."""
 
 import asyncio
 import logging
@@ -22,21 +22,14 @@ class MessageHandler(commands.Cog):
     """
 
     def __init__(self, bot: commands.Bot) -> None:
-        """
-        Инициализирует ког и словарь для кулдаунов.
-
-        Args:
-            bot: Экземпляр бота Discord.
-        """
+        """Подготавливает счётчики сообщений и ограничения частоты ответов."""
         self.bot: commands.Bot = bot
-        # Словарь для отслеживания времени последней обработки сообщения от пользователя
-        # {user_id: timestamp}
         self.cooldowns: dict[int, float] = {}
         self.stats_manager: UserStatsDataManager = UserStatsDataManager()
         self._stats_tasks: set[asyncio.Task[None]] = set()
 
     def _on_stats_task_done(self, task: asyncio.Task[None]) -> None:
-        """Удаляет завершённую задачу счётчика и забирает возможное исключение."""
+        """Освобождает ссылку на задачу и сообщает об ошибке фоновой записи."""
         self._stats_tasks.discard(task)
         try:
             task.result()
@@ -46,35 +39,23 @@ class MessageHandler(commands.Cog):
             logger.exception("Ошибка фоновой записи счётчика сообщений")
 
     async def cog_unload(self) -> None:
-        """Вызывается при выгрузке кога.
-
-        Выполняет необходимые действия для корректного завершения работы кога.
-        """
+        """Дожидается записи счётчиков перед выгрузкой обработчика."""
         if self._stats_tasks:
             await asyncio.gather(*tuple(self._stats_tasks), return_exceptions=True)
         logger.info(f"Ког {self.__class__.__name__} выгружается")
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
-        """
-        Событие: вызывается при получении нового сообщения.
-
-        Фильтрует сообщения и вызывает обработчик `handle_message`.
-        Применяет кулдаун для предотвращения спама реакциями.
-
-        Args:
-            message: Объект сообщения Discord.
-        """
+        """Учитывает обычные сообщения на сервере и ограничивает частоту ответов бота."""
         if message.author.bot or message.guild is None:
             return
 
         prefixes = await self.bot.get_prefix(message)
-        # Если prefixes это строка, оборачиваем в список для единообразия
         if isinstance(prefixes, str):
             prefixes = [prefixes]
 
         is_command = False
-        if prefixes:  # Проверяем, что prefixes не пустой
+        if prefixes:
             for p in prefixes:
                 if message.content.startswith(p):
                     is_command = True
@@ -85,9 +66,7 @@ class MessageHandler(commands.Cog):
 
         author_id = message.author.id
 
-        # Счётчик сообщений для wrapped считаем БЕЗ анти-спам кулдауна (иначе
-        # потеряем большинство сообщений активных болтунов). Запускаем фоном,
-        # чтобы запись в БД не тормозила обработку сообщения.
+        # Ограничение частоты ответов не должно уменьшать число сообщений в Wrapped.
         stats_task = asyncio.create_task(
             self.stats_manager.add_message(author_id),
             name=f"message-stats-{author_id}",
@@ -106,9 +85,7 @@ class MessageHandler(commands.Cog):
             cutoff = current_time - 10
             self.cooldowns = {uid: ts for uid, ts in self.cooldowns.items() if ts > cutoff}
 
-        # Вызываем основную логику обработки сообщения из utils
         try:
-            # Импорт внутри метода для избежания потенциальных циклических зависимостей при запуске
             from utils.message_utils import handle_message
 
             await handle_message(message)
@@ -117,11 +94,6 @@ class MessageHandler(commands.Cog):
 
 
 async def setup(bot: commands.Bot) -> None:
-    """
-    Добавляет ког MessageHandler к боту.
-
-    Args:
-        bot: Экземпляр discord.ext.commands.Bot.
-    """
+    """Регистрирует обработчик сообщений сервера."""
     await bot.add_cog(MessageHandler(bot))
     logger.info("Ког MessageHandler добавлен к боту.")

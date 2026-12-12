@@ -2,7 +2,7 @@
 
 import sys
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
@@ -11,9 +11,15 @@ from discord.ext import commands
 # Добавляем корень проекта в sys.path для корректного импорта модулей
 sys.path.insert(0, str(Path(__file__).parent.parent.resolve()))
 
-
-# Импортируем BotSettings для мока
+from config import settings as config_settings
 from config.settings import BotSettings
+
+
+@pytest.fixture(autouse=True)
+def isolate_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Изолирует кэш настроек и исключает чтение локального .env из тестов."""
+    monkeypatch.setattr(config_settings, "_settings", None)
+    monkeypatch.setitem(BotSettings.model_config, "env_file", None)
 
 
 @pytest.fixture
@@ -33,7 +39,7 @@ def mock_bot():
     settings.channels = MagicMock()
     settings.channels.activity_reports = 573665353327181824
     settings.channels.anime = 298811309640646666
-    settings.channels.logging = 1365045098785542224 # Добавим ID для логгирования
+    settings.channels.logging = 1365045098785542224
     settings.twitch_client_id = "fake_twitch_id"
     settings.twitch_client_secret = "fake_twitch_secret"
     settings.limits = MagicMock()
@@ -49,15 +55,9 @@ def mock_bot():
 
     settings.twitch = MagicMock()
     settings.twitch.check_interval = 60
-    settings.twitch.notification_timeout = 3600
     settings.twitch.startup_delay = 1
     settings.twitch.embed_color = "#9146FF"
     settings.limits.twitch_streamers_chunk = 900
-
-    settings.update = MagicMock()
-    settings.update.restart_command = "systemctl --user restart discord-bot.service"
-    settings.timeouts.update_restart_delay = 3
-    settings.limits.update_output_max_length = 1900
 
     bot.settings = settings
 

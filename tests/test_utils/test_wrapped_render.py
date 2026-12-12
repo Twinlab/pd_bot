@@ -1,9 +1,7 @@
 """Тесты рендера wrapped-карточек (проверяем, что выходит валидный PNG)."""
 
 from io import BytesIO
-from pathlib import Path
 
-import pytest
 from PIL import Image
 
 from utils.wrapped.builder import NamedValue, Nomination, PersonalWrapped, ServerWrapped
@@ -11,28 +9,12 @@ from utils.wrapped.render import render_personal_card, render_server_card
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
-# Куда складывать превью для глазного контроля (downloads/ в .gitignore).
-_PREVIEW_DIR = Path(__file__).resolve().parents[2] / "downloads"
-
-
-@pytest.fixture(autouse=True)
-def _preview_directory(tmp_path, monkeypatch):
-    monkeypatch.setattr(__import__(__name__, fromlist=[""]), "_PREVIEW_DIR", tmp_path)
-
 
 def _fake_avatar(color: tuple[int, int, int] = (90, 120, 200)) -> bytes:
     """Маленький валидный PNG как имитация аватара пользователя."""
     buf = BytesIO()
     Image.new("RGB", (64, 64), color).save(buf, format="PNG")
     return buf.getvalue()
-
-
-def _write_preview(name: str, png: bytes) -> None:
-    try:
-        _PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
-        (_PREVIEW_DIR / name).write_bytes(png)
-    except OSError:
-        pass
 
 
 def _full_server() -> ServerWrapped:
@@ -56,22 +38,20 @@ def _full_server() -> ServerWrapped:
     )
 
 
-def test_render_server_card_returns_png():
+def test_render_server_card_returns_png() -> None:
     png = render_server_card(_full_server(), lambda uid: f"User{uid}")
     assert png.startswith(_PNG_SIGNATURE)
     assert len(png) > 1000
-    _write_preview("wrapped_preview_server.png", png)
 
 
-def test_render_server_card_with_avatars():
+def test_render_server_card_with_avatars() -> None:
     summary = _full_server()
     avatars = {nom.user_id: _fake_avatar() for nom in summary.nominations if nom.user_id}
     png = render_server_card(summary, lambda uid: f"User{uid}", avatars)
     assert png.startswith(_PNG_SIGNATURE)
-    _write_preview("wrapped_preview_server_avatars.png", png)
 
 
-def test_render_server_card_empty():
+def test_render_server_card_empty() -> None:
     # «Первый месяц»: сообщения/войс ещё не накопились (data_since недавно),
     # а игры уже есть из давно работающего модуля активности.
     summary = ServerWrapped(
@@ -90,10 +70,9 @@ def test_render_server_card_empty():
     )
     png = render_server_card(summary, lambda uid: f"User{uid}")
     assert png.startswith(_PNG_SIGNATURE)
-    _write_preview("wrapped_preview_empty.png", png)
 
 
-def test_render_personal_card_returns_png():
+def test_render_personal_card_returns_png() -> None:
     personal = PersonalWrapped(
         user_id=1,
         period_label="2026 год",
@@ -113,9 +92,11 @@ def test_render_personal_card_returns_png():
     png = render_personal_card(personal, "Тестовый Юзер", _fake_avatar((200, 90, 140)))
     assert png.startswith(_PNG_SIGNATURE)
     assert len(png) > 1000
-    _write_preview("wrapped_preview_personal.png", png)
 
 
-def test_render_survives_broken_avatar():
-    png = render_server_card(_full_server(), lambda uid: f"User{uid}", {1: b"broken"})
+def test_render_survives_broken_avatar() -> None:
+    summary = _full_server()
+    names = {uid: f"User{uid}" for uid in range(1, 5)}
+    png = render_server_card(summary, names.__getitem__, {1: b"broken"})
     assert png.startswith(_PNG_SIGNATURE)
+    assert png == render_server_card(summary, names.__getitem__)

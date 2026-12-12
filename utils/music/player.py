@@ -1,16 +1,7 @@
-"""Кастомный плеер на базе :class:`wavelink.Player`.
+"""Плеер Wavelink с общей панелью управления и проверкой прав заказчика.
 
-Wavelink хранит очередь, текущий трек, громкость, паузу и фильтры внутри
-самого плеера. Нам нужно дополнительно вести:
-
-* ``text_channel`` — куда отправлять/обновлять сообщение "Сейчас играет";
-* ``now_playing_message`` — последнее отправленное such сообщение, чтобы при
-  смене трека редактировать его, а не плодить новые;
-* привязку "трек -> заказчик" — для проверки прав на ``/skip`` / ``/pause``.
-
-Привязка хранится прямо в ``track.extras.requester_id`` (Lavalink 4 поддерживает
-``userData`` поле и wavelink пробрасывает его как ``extras``), что избавляет
-нас от отдельного словаря.
+Lavalink передаёт ID заказчика вместе с треком через ``userData``.
+В Wavelink это поле доступно как ``track.extras.requester_id``.
 """
 
 from __future__ import annotations
@@ -35,10 +26,10 @@ _connect_task: asyncio.Task[None] | None = None
 
 
 class MusicPlayer(wavelink.Player):
-    """Расширение :class:`wavelink.Player` с привязкой к текстовому каналу."""
+    """Хранит канал и сообщение плеера для обновления одной панели при смене трека."""
 
     def __init__(self, *args: object, **kwargs: object) -> None:
-        """Инициализирует плеер с пустыми вспомогательными полями."""
+        """Создаёт плеер без привязки к сообщению."""
         super().__init__(*args, **kwargs)
         self.text_channel: discord.TextChannel | discord.Thread | None = None
         self.now_playing_message: discord.Message | None = None
@@ -46,7 +37,7 @@ class MusicPlayer(wavelink.Player):
         self.now_playing_lock = asyncio.Lock()
 
     async def on_voice_state_update(self, data: GuildVoiceStatePayload, /) -> None:
-        """Завершает voice handshake независимо от порядка Gateway-событий."""
+        """Завершает подключение к голосовому каналу при любом порядке событий Discord."""
         await super().on_voice_state_update(data)
 
         voice = self._voice_state["voice"]
@@ -75,7 +66,7 @@ class MusicPlayer(wavelink.Player):
         await self._dispatch_voice_update()
 
     async def on_voice_server_update(self, data: VoiceServerUpdatePayload, /) -> None:
-        """Логирует безопасное состояние server-части voice handshake."""
+        """Отмечает получение параметров голосового сервера, не раскрывая их значения."""
         logger.info(
             "Получен VOICE_SERVER_UPDATE (endpoint=%s, token_present=%s, state=%s).",
             bool(data.get("endpoint")),
@@ -86,24 +77,14 @@ class MusicPlayer(wavelink.Player):
 
     @staticmethod
     def assign_requester(track: wavelink.Playable, user: discord.Member) -> None:
-        """Запоминает в ``track.extras`` ID заказавшего трек пользователя.
-
-        Это нужно для проверки прав в ``/skip``/``/pause``/``/remove`` —
-        обычный пользователь может пропускать только свои треки.
-        """
+        """Сохраняет ID заказчика, не затрагивая остальные поля ``track.extras``."""
         existing: dict[str, object] = dict(vars(track.extras)) if track.extras is not None else {}
         existing["requester_id"] = user.id
         track.extras = existing
 
     @staticmethod
     def get_requester_id(track: wavelink.Playable | None) -> int | None:
-        """Возвращает ID заказчика трека, либо ``None``.
-
-        Поддерживает оба варианта хранения ``extras``:
-        :class:`wavelink.ExtrasNamespace` (продакшен) и обычный ``dict``
-        (в тестовых сценариях, когда мы присваиваем словарь напрямую без
-        wavelink-конвертера в свойстве).
-        """
+        """Читает ID заказчика из ``ExtrasNamespace`` или словаря, если он задан."""
         if track is None:
             return None
         extras = track.extras
@@ -126,17 +107,10 @@ class MusicPlayer(wavelink.Player):
         *,
         admin_only: bool = False,
     ) -> bool:
-        """Может ли участник управлять текущим воспроизведением.
+        """Проверяет право управления треком.
 
-        Правило: администратор гильдии может всё. Если ``admin_only=False`` и
-        участник — заказчик текущего трека, тоже может. Иначе нет.
-
-        Args:
-            member: Участник Discord.
-            admin_only: Если ``True``, только админ имеет доступ.
-
-        Returns:
-            ``True`` если разрешено.
+        Администратор управляет любым треком. Заказчик управляет своим,
+        если действие не помечено ``admin_only``.
         """
         if member.guild_permissions.administrator:
             return True
@@ -146,22 +120,10 @@ class MusicPlayer(wavelink.Player):
 
 
 async def setup_node(bot: commands.Bot) -> None:
-    """Запускает фоновое подключение к Lavalink-ноде.
+    """Подключает Lavalink в фоне, если нода ещё не зарегистрирована.
 
-    ВАЖНО: `wavelink.Pool.connect` блокируется до момента успешного подключения
-    (с бесконечными retry при недоступности ноды), поэтому делать его
-    синхронно из ``cog_load`` нельзя — иначе при отсутствии Lavalink на VM
-    бот зависнет на старте и Discord-таймаут уронит весь процесс.
-
-    Поэтому регистрация ноды и сам `connect` уезжают в фоновую задачу:
-    музыкальный ког грузится мгновенно, бот стартует, а wavelink сам подцепит
-    Lavalink, когда тот станет доступен. Если ноды нет вовсе — музыкальные
-    команды будут отвечать ошибкой, но остальная функциональность бота не
-    пострадает.
-
-    Параметры читаются из ``bot.settings.music.lavalink``. Метод
-    идемпотентен — повторный вызов не плодит дубликаты, если нода с тем же
-    ``identifier`` уже в пуле.
+    Ожидание ``Pool.connect`` при загрузке кога задержало бы запуск всего бота
+    на время повторных попыток подключения к недоступной ноде.
     """
     settings = getattr(bot, "settings", None)
     if settings is None:
@@ -175,7 +137,6 @@ async def setup_node(bot: commands.Bot) -> None:
     scheme = "https" if cfg.secure else "http"
     uri = f"{scheme}://{cfg.host}:{cfg.port}"
 
-    # Если нода уже зарегистрирована — выходим, второй раз не подключаемся.
     pool_nodes: dict[str, wavelink.Node] = wavelink.Pool.nodes  # type: ignore[assignment]
     if cfg.identifier in pool_nodes:
         logger.info("Lavalink-нода %s уже зарегистрирована, пропускаем connect.", cfg.identifier)
@@ -212,7 +173,7 @@ async def setup_node(bot: commands.Bot) -> None:
 
 
 async def close_nodes() -> None:
-    """Закрывает все Lavalink-ноды (используется при выгрузке кога)."""
+    """Отменяет незавершённое подключение и закрывает все ноды Lavalink."""
     global _connect_task
     if _connect_task is not None and not _connect_task.done():
         _connect_task.cancel()

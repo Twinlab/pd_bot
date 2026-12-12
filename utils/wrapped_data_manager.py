@@ -1,4 +1,4 @@
-"""Согласованный снимок месячного wrapped без подмены ошибок пустыми данными."""
+"""Согласованные снимки статистики за месяц или год для Wrapped."""
 
 from collections import defaultdict
 from dataclasses import dataclass
@@ -12,7 +12,7 @@ from utils.user_stats_data_manager import UserStatsDataManager, UserTotals
 
 @dataclass(frozen=True)
 class MonthlySnapshot:
-    """Статистика месяца вместе с ещё не перенесёнными дневными записями."""
+    """Данные за выбранный период с учётом ещё не перенесённых дневных записей."""
 
     users: dict[int, UserTotals]
     games: dict[int, dict[str, int]]

@@ -226,7 +226,7 @@ async def test_named_legacy_group_can_return_old_or_new_card(
     assert record in choose.call_args.args[0]
     assert None in choose.call_args.args[0]
     if use_legacy:
-        legacy[1].assert_awaited_once_with(ctx, "Author", embed=False)
+        legacy[1].assert_awaited_once_with(ctx, "Author")
         ctx.send.assert_not_awaited()
     else:
         assert ctx.send.call_args.kwargs["file"].filename == "quote-1000.webp"
@@ -247,11 +247,27 @@ async def test_random_default_includes_both_collections(
         await cog.quote.callback(cog, ctx, None)
     assert set(choice.call_args_list[0].args[0]) == {"archive", "user:300"}
     if selected == "archive":
-        legacy[1].assert_awaited_once_with(ctx, "archive", embed=False)
+        legacy[1].assert_awaited_once_with(ctx, "archive")
         ctx.send.assert_not_awaited()
     else:
         assert ctx.send.call_args.kwargs["file"].filename == f"quote-{record.message_id}.webp"
         legacy[1].assert_not_awaited()
+
+
+@pytest.mark.parametrize("query", ["aUtHoR", "АВТОР"])
+async def test_match_author_by_nickname_or_display_name(cog: FunCog, ctx, legacy, query) -> None:
+    record = await add_record(cog)
+    await cog.quote.callback(cog, ctx, query)
+    assert ctx.send.call_args.kwargs["file"].filename == f"quote-{record.message_id}.webp"
+    legacy[1].assert_not_awaited()
+
+
+async def test_exact_folder_precedes_case_insensitive_alias(cog: FunCog, ctx, legacy) -> None:
+    await add_record(cog, name="author")
+    legacy[0].return_value = ["Author", "author"]
+    await cog.quote.callback(cog, ctx, "author")
+    legacy[1].assert_awaited_once_with(ctx, "author")
+    ctx.send.assert_not_awaited()
 
 
 async def test_hidden_author_id_never_falls_back_to_legacy(cog: FunCog, ctx, legacy) -> None:

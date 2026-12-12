@@ -1,16 +1,14 @@
 """Тесты для модуля quotes_utils.py."""
 
-import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from utils import quotes_utils
 from utils.quotes_utils import (
     FolderNotFoundError,
     NoImagesFoundError,
-    _invalidate_quotes_cache,
-    get_folder_stats,
     get_images_from_folder,
     get_quotes_path,
     get_random_image_from_folder,
@@ -22,11 +20,18 @@ from utils.quotes_utils import (
 
 
 @pytest.fixture(autouse=True)
-def _clear_quotes_cache():
-    """TTL-кэш sсcan_quotes_folders/get_images_from_folder может протечь между тестами."""
-    _invalidate_quotes_cache()
-    yield
-    _invalidate_quotes_cache()
+def _clear_quotes_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Изолирует кэш старых коллекций между тестами."""
+    monkeypatch.setattr(quotes_utils, "_folder_listing_cache", {})
+    monkeypatch.setattr(quotes_utils, "_folders_list_cache", None)
+
+
+@pytest.fixture
+def archive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Подменяет настройки старой коллекции во временной папке."""
+    monkeypatch.setattr(quotes_utils, "get_quotes_path", lambda: tmp_path)
+    monkeypatch.setattr(quotes_utils, "get_supported_extensions", lambda: [".jpg", ".png"])
+    return tmp_path
 
 
 class TestQuotesUtilsBasic:
@@ -38,7 +43,7 @@ class TestQuotesUtilsBasic:
         mock_settings = MagicMock()
         mock_settings.fun.quotes.assets_path = "test/quotes"
         mock_get_settings.return_value = mock_settings
-        
+
         result = get_quotes_path()
 
         assert isinstance(result, Path)
@@ -50,146 +55,85 @@ class TestQuotesUtilsBasic:
         mock_settings = MagicMock()
         mock_settings.fun.quotes.supported_extensions = [".jpg", ".png", ".gif"]
         mock_get_settings.return_value = mock_settings
-        
+
         result = get_supported_extensions()
-        
+
         assert result == [".jpg", ".png", ".gif"]
 
 
-class TestScanQuotesFolders:
-    """Тесты для функции scan_quotes_folders."""
+def test_scan_quotes_folders_success(archive: Path) -> None:
+    """В выборку входят только папки с файлами разрешённых типов."""
+    for folder, filename in (("second", "photo.jpg"), ("first", "quote.PNG"), ("empty", "a.txt")):
+        (archive / folder).mkdir()
+        (archive / folder / filename).touch()
+    (archive / "empty" / "fake.jpg").mkdir()
+    (archive / "image.jpg").touch()
 
-    @patch("utils.quotes_utils.get_quotes_path")
-    @patch("utils.quotes_utils.get_supported_extensions")
-    def test_scan_quotes_folders_success(self, mock_extensions, mock_path):
-        """Тест успешного сканирования папок."""
-        mock_extensions.return_value = [".jpg", ".png"]
-        
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
-            mock_path.return_value = temp_path
-            
-            # Создаем тестовые папки и файлы
-            folder1 = temp_path / "folder1"
-            folder1.mkdir()
-            (folder1 / "image1.jpg").touch()
-            
-            folder2 = temp_path / "folder2"
-            folder2.mkdir()
-            (folder2 / "image2.png").touch()
-            
-            # Папка без изображений
-            folder3 = temp_path / "empty"
-            folder3.mkdir()
-            (folder3 / "text.txt").touch()
-            
-            result = scan_quotes_folders()
-            
-            assert "folder1" in result
-            assert "folder2" in result
-            assert "empty" not in result
-            assert len(result) == 2
-
-    @patch("utils.quotes_utils.get_quotes_path")
-    def test_scan_quotes_folders_no_directory(self, mock_path):
-        """Тест сканирования несуществующей папки."""
-        mock_path.return_value = Path("/nonexistent/path")
-        
-        result = scan_quotes_folders()
-        
-        assert result == []
-
-    @patch("utils.quotes_utils.get_quotes_path")
-    @patch("utils.quotes_utils.get_supported_extensions")
-    def test_scan_quotes_folders_error(self, mock_extensions, mock_path):
-        """Тест обработки ошибки при сканировании."""
-        mock_extensions.return_value = [".jpg"]
-        mock_path.return_value.exists.return_value = True
-        mock_path.return_value.iterdir.side_effect = PermissionError("Access denied")
-        
-        result = scan_quotes_folders()
-        
-        assert result == []
+    assert scan_quotes_folders() == ["first", "second"]
 
 
-class TestValidateFolderExists:
-    """Тесты для функции validate_folder_exists."""
-
-    def test_validate_folder_exists_empty_name(self):
-        """Тест валидации пустого имени папки."""
-        assert validate_folder_exists("") is False
-        assert validate_folder_exists(None) is False
-
-    @patch("utils.quotes_utils.get_quotes_path")
-    @patch("utils.quotes_utils.get_supported_extensions")
-    def test_validate_folder_exists_success(self, mock_extensions, mock_path):
-        """Тест успешной валидации папки."""
-        mock_extensions.return_value = [".jpg"]
-        
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
-            mock_path.return_value = temp_path
-            
-            # Создаем тестовую папку с изображением
-            folder = temp_path / "test_folder"
-            folder.mkdir()
-            (folder / "image.jpg").touch()
-            
-            result = validate_folder_exists("test_folder")
-            
-            assert result is True
-
-    @patch("utils.quotes_utils.get_quotes_path")
-    def test_validate_folder_exists_not_found(self, mock_path):
-        """Тест валидации несуществующей папки."""
-        with tempfile.TemporaryDirectory() as temp_dir:
-            mock_path.return_value = Path(temp_dir)
-            
-            result = validate_folder_exists("nonexistent")
-            
-            assert result is False
+@patch("utils.quotes_utils.get_quotes_path")
+def test_scan_quotes_folders_no_directory(mock_path: MagicMock, tmp_path: Path) -> None:
+    mock_path.return_value = tmp_path / "missing"
+    assert scan_quotes_folders() == []
 
 
-class TestGetImagesFromFolder:
-    """Тесты для функции get_images_from_folder."""
+@patch("utils.quotes_utils.get_quotes_path")
+def test_scan_quotes_folders_error(mock_path: MagicMock) -> None:
+    mock_path.return_value.exists.return_value = True
+    mock_path.return_value.iterdir.side_effect = PermissionError("Access denied")
+    assert scan_quotes_folders() == []
 
-    @patch("utils.quotes_utils.validate_folder_exists")
-    def test_get_images_from_folder_not_found(self, mock_validate):
-        """Тест получения изображений из несуществующей папки."""
-        mock_validate.return_value = False
-        
-        with pytest.raises(FolderNotFoundError):
-            get_images_from_folder("nonexistent")
 
-    @patch("utils.quotes_utils.validate_folder_exists")
-    @patch("utils.quotes_utils.get_quotes_path")
-    @patch("utils.quotes_utils.get_supported_extensions")
-    def test_get_images_from_folder_success(self, mock_extensions, mock_path, mock_validate):
-        """Тест успешного получения изображений."""
-        mock_validate.return_value = True
-        mock_extensions.return_value = [".jpg", ".png"]
-        
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
-            mock_path.return_value = temp_path
-            
-            # Создаем тестовую папку с изображениями
-            folder = temp_path / "test_folder"
-            folder.mkdir()
-            image1 = folder / "image1.jpg"
-            image2 = folder / "image2.png"
-            text_file = folder / "text.txt"
-            
-            image1.touch()
-            image2.touch()
-            text_file.touch()
-            
-            result = get_images_from_folder("test_folder")
-            
-            assert len(result) == 2
-            assert image1 in result
-            assert image2 in result
-            assert text_file not in result
+def test_validate_folder_exists(archive: Path) -> None:
+    (archive / "quotes").mkdir()
+    assert not validate_folder_exists("quotes")
+    (archive / "quotes" / "photo.JPG").touch()
+    assert validate_folder_exists("quotes")
+
+
+@pytest.mark.parametrize("name", ["", None, "nonexistent", ".."])
+def test_validate_folder_rejects_missing_or_invalid_names(archive: Path, name: str) -> None:
+    assert not validate_folder_exists(name)
+
+
+def test_get_images_from_folder_not_found(archive: Path) -> None:
+    with pytest.raises(FolderNotFoundError):
+        get_images_from_folder("missing")
+
+
+def test_get_images_from_folder_success(archive: Path) -> None:
+    folder = archive / "quotes"
+    folder.mkdir()
+    for filename in ("one.jpg", "two.PNG", "text.txt"):
+        (folder / filename).touch()
+    (folder / "subfolder.jpg").mkdir()
+
+    images = get_images_from_folder("quotes")
+    assert sorted(images) == [folder / "one.jpg", folder / "two.PNG"]
+
+
+def test_scan_and_image_cache_return_copies_until_expiry(archive: Path) -> None:
+    folder = archive / "one"
+    folder.mkdir()
+    first = folder / "1.png"
+    first.touch()
+    with patch("utils.quotes_utils.time") as fake_time:
+        clock = fake_time.monotonic
+        clock.return_value = 100
+        scan_quotes_folders().clear()
+        get_images_from_folder("one").clear()
+        second = folder / "2.jpg"
+        second.touch()
+        (archive / "two").mkdir()
+        (archive / "two" / "pic.png").touch()
+
+        clock.return_value += quotes_utils._FOLDER_CACHE_TTL - 1
+        assert scan_quotes_folders() == ["one"]
+        assert get_images_from_folder("one") == [first]
+        clock.return_value += 1
+        assert scan_quotes_folders() == ["one", "two"]
+        assert sorted(get_images_from_folder("one")) == [first, second]
 
 
 class TestGetRandomImageFromFolder:
@@ -200,9 +144,9 @@ class TestGetRandomImageFromFolder:
         """Тест получения случайного изображения."""
         mock_images = [Path("image1.jpg"), Path("image2.png")]
         mock_get_images.return_value = mock_images
-        
+
         result = get_random_image_from_folder("test_folder")
-        
+
         assert result in mock_images
         mock_get_images.assert_called_once_with("test_folder")
 
@@ -210,197 +154,54 @@ class TestGetRandomImageFromFolder:
     def test_get_random_image_from_folder_error(self, mock_get_images):
         """Тест обработки ошибки при получении случайного изображения."""
         mock_get_images.side_effect = FolderNotFoundError("Folder not found")
-        
+
         with pytest.raises(FolderNotFoundError):
             get_random_image_from_folder("nonexistent")
 
 
-class TestSendRandomQuoteImage:
-    """Тесты для функции send_random_quote_image."""
+@patch("utils.quotes_utils.get_random_image_from_folder")
+async def test_send_random_quote_image_success(mock_get_image: MagicMock) -> None:
+    """Команда выдаёт старую цитату как обычное вложение."""
+    mock_get_image.return_value.name = "test_image.jpg"
+    mock_get_image.return_value.read_bytes.return_value = b"fake-image-bytes"
+    ctx = MagicMock(send=AsyncMock())
 
-    @pytest.mark.asyncio
-    @patch("utils.quotes_utils.get_random_image_from_folder")
-    @patch("utils.quotes_utils.get_settings")
-    async def test_send_random_quote_image_success(self, mock_settings, mock_get_image):
-        """Тест успешной отправки изображения."""
-        mock_settings.return_value.colors.default = "#0099ff"
-        mock_image_path = MagicMock()
-        mock_image_path.name = "test_image.jpg"
-        mock_image_path.read_bytes = MagicMock(return_value=b"fake-image-bytes")
-        mock_get_image.return_value = mock_image_path
+    await send_random_quote_image(ctx, "test_folder")
 
-        mock_ctx = MagicMock()
-        mock_ctx.send = AsyncMock()
-
-        await send_random_quote_image(mock_ctx, "test_folder")
-
-        mock_get_image.assert_called_once_with("test_folder")
-        mock_image_path.read_bytes.assert_called_once()
-        mock_ctx.send.assert_called_once()
-
-        call_args = mock_ctx.send.call_args
-        assert "embed" in call_args.kwargs
-        assert "file" in call_args.kwargs
-
-    @pytest.mark.asyncio
-    @patch("utils.quotes_utils.get_random_image_from_folder")
-    @patch("utils.quotes_utils.get_settings")
-    async def test_send_random_quote_image_folder_not_found(self, mock_settings, mock_get_image):
-        """Тест отправки изображения из несуществующей папки."""
-        mock_settings.return_value.colors.error = "#ff0000"
-        mock_get_image.side_effect = FolderNotFoundError("Folder not found")
-        
-        mock_ctx = MagicMock()
-        mock_ctx.send = AsyncMock()
-        
-        await send_random_quote_image(mock_ctx, "nonexistent")
-        
-        # Проверяем, что отправлено сообщение об ошибке
-        mock_ctx.send.assert_called_once()
-        call_args = mock_ctx.send.call_args
-        assert call_args.kwargs.get("ephemeral") is True
+    mock_get_image.assert_called_once_with("test_folder")
+    mock_get_image.return_value.read_bytes.assert_called_once()
+    ctx.send.assert_awaited_once()
+    sent = ctx.send.await_args.kwargs
+    assert sent["ephemeral"] is False
+    assert "embed" not in sent
+    assert sent["file"].filename == "test_image.jpg"
+    assert sent["file"].fp.read() == b"fake-image-bytes"
 
 
-class TestGetFolderStats:
-    """Тесты для функции get_folder_stats."""
+@pytest.mark.parametrize(
+    ("error", "title", "description"),
+    [
+        (FolderNotFoundError("Нет папки"), "❌ Ошибка", "Нет папки"),
+        (NoImagesFoundError("Нет файлов"), "❌ Ошибка", "Нет файлов"),
+        (
+            OSError("private details"),
+            "❌ Произошла ошибка",
+            "Не удалось отправить изображение. Попробуйте позже.",
+        ),
+    ],
+)
+async def test_image_error_is_private(error: Exception, title: str, description: str) -> None:
+    ctx = MagicMock(send=AsyncMock())
+    with (
+        patch("utils.quotes_utils.get_random_image_from_folder", side_effect=error),
+        patch("utils.quotes_utils.get_settings") as settings,
+    ):
+        settings.return_value.colors.error = "#ff0000"
+        await send_random_quote_image(ctx, "test_folder")
 
-    @patch("utils.quotes_utils.validate_folder_exists")
-    def test_get_folder_stats_not_found(self, mock_validate):
-        """Тест получения статистики несуществующей папки."""
-        mock_validate.return_value = False
-
-        result = get_folder_stats("nonexistent")
-
-        assert result == {"total_images": 0}
-
-    @patch("utils.quotes_utils.validate_folder_exists")
-    @patch("utils.quotes_utils.get_images_from_folder")
-    def test_get_folder_stats_success(self, mock_get_images, mock_validate):
-        """Тест успешного получения статистики папки."""
-        mock_validate.return_value = True
-        mock_images = [
-            Path("image1.jpg"),
-            Path("image2.jpg"),
-            Path("image3.png"),
-        ]
-        mock_get_images.return_value = mock_images
-        
-        result = get_folder_stats("test_folder")
-        
-        expected = {"total_images": 3}
-
-        assert result == expected
-
-
-class TestUIComponents:
-    """Тесты для UI компонентов."""
-
-    def test_quotes_folder_select_init(self):
-        """Тест инициализации QuotesFolderSelect."""
-        from utils.quotes_utils import QuotesFolderSelect
-        
-        mock_interaction = MagicMock()
-        
-        with patch("utils.quotes_utils.scan_quotes_folders") as mock_scan:
-            with patch("utils.quotes_utils.get_settings") as mock_settings:
-                mock_scan.return_value = ["folder1", "folder2"]
-                mock_settings.return_value.fun.quotes.max_folders_in_select = 25
-                
-                select = QuotesFolderSelect(mock_interaction)
-                
-                assert select.original_interaction == mock_interaction
-                assert len(select.options) == 2
-
-    @pytest.mark.asyncio
-    async def test_quotes_select_view_init(self):
-        """Тест инициализации QuotesSelectView."""
-        from utils.quotes_utils import QuotesSelectView
-        
-        mock_interaction = MagicMock()
-        
-        with patch("utils.quotes_utils.get_settings") as mock_settings:
-            mock_settings.return_value.fun.quotes.view_timeout = 300
-            
-            view = QuotesSelectView(mock_interaction)
-            
-            assert view.original_interaction == mock_interaction
-            assert view.timeout == 300.0
-
-
-def _message_with_attachment(filename: str, *, author_name: str = "Coolguy") -> MagicMock:
-    """Мок сообщения с одним вложением ``filename`` от автора ``author_name``."""
-    attachment = MagicMock()
-    attachment.filename = filename
-    attachment.read = AsyncMock(return_value=b"img-bytes")
-    message = MagicMock()
-    message.id = 4242
-    message.attachments = [attachment]
-    message.author = MagicMock()
-    message.author.name = author_name
-    return message
-
-
-class TestSanitizeFolderName:
-    """Тесты для _sanitize_folder_name."""
-
-    def test_strips_path_separators(self):
-        from utils.quotes_utils import _sanitize_folder_name
-
-        assert _sanitize_folder_name("../../etc") == "etc"
-        assert _sanitize_folder_name("a/b") == "a_b"
-
-    def test_empty_falls_back(self):
-        from utils.quotes_utils import _sanitize_folder_name
-
-        assert _sanitize_folder_name("...") == "unknown"
-
-
-class TestAddQuoteFromMessage:
-    """Тесты для add_quote_from_message."""
-
-    @pytest.mark.asyncio
-    @patch("utils.quotes_utils.get_quotes_path")
-    @patch("utils.quotes_utils.get_supported_extensions")
-    async def test_saves_image_attachment(self, mock_extensions, mock_path):
-        from utils.quotes_utils import add_quote_from_message
-
-        mock_extensions.return_value = [".jpg", ".png"]
-        with tempfile.TemporaryDirectory() as temp_dir:
-            mock_path.return_value = Path(temp_dir)
-            message = _message_with_attachment("pic.PNG", author_name="Cool/Guy")
-
-            folder = await add_quote_from_message(message)
-
-            assert folder == "Cool_Guy"
-            saved = Path(temp_dir) / "Cool_Guy" / "4242.png"
-            assert saved.exists()
-            assert saved.read_bytes() == b"img-bytes"
-
-    @pytest.mark.asyncio
-    @patch("utils.quotes_utils.get_quotes_path")
-    @patch("utils.quotes_utils.get_supported_extensions")
-    async def test_no_image_raises(self, mock_extensions, mock_path):
-        from utils.quotes_utils import NoImagesFoundError, add_quote_from_message
-
-        mock_extensions.return_value = [".jpg", ".png"]
-        with tempfile.TemporaryDirectory() as temp_dir:
-            mock_path.return_value = Path(temp_dir)
-            message = _message_with_attachment("notes.txt")
-
-            with pytest.raises(NoImagesFoundError):
-                await add_quote_from_message(message)
-
-    @pytest.mark.asyncio
-    @patch("utils.quotes_utils.get_quotes_path")
-    @patch("utils.quotes_utils.get_supported_extensions")
-    async def test_read_failure_raises_quoteserror(self, mock_extensions, mock_path):
-        from utils.quotes_utils import QuotesError, add_quote_from_message
-
-        mock_extensions.return_value = [".jpg", ".png"]
-        with tempfile.TemporaryDirectory() as temp_dir:
-            mock_path.return_value = Path(temp_dir)
-            message = _message_with_attachment("pic.jpg")
-            message.attachments[0].read = AsyncMock(side_effect=RuntimeError("network"))
-
-            with pytest.raises(QuotesError):
-                await add_quote_from_message(message)
+    ctx.send.assert_awaited_once()
+    sent = ctx.send.await_args.kwargs
+    assert sent["ephemeral"] is True
+    assert sent["embed"].title == title
+    assert sent["embed"].description == description
+    assert sent["embed"].colour.value == 0xFF0000

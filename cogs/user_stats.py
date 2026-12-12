@@ -1,9 +1,6 @@
-"""Ког трекинга сообщений/голоса и генерации wrapped-сводок.
+"""Учёт голосового времени, перенос дневной статистики и рассылка итогов Wrapped.
 
-Сообщения считаются в [handlers/message_handler.py]; здесь живёт «умный» трекинг
-голоса (зачёт времени только при реальной активности), перенос дневных данных в
-помесячные, а также автоматические и ручные wrapped-посты (месячный/годовой
-серверный и персональная рассылка в ЛС).
+Сообщения учитывает обработчик в ``handlers.message_handler``.
 """
 
 import asyncio
@@ -19,7 +16,6 @@ from discord.ext import commands, tasks
 
 from config import get_settings
 from utils.activity.helpers import is_application
-from utils.activity_data_manager import ActivityDataManager
 from utils.channel_permissions import public_message_channel_ids
 from utils.error_handler import command_error_handler, safe_send
 from utils.role_reaction_data_manager import RoleReactionDataManager
@@ -52,7 +48,6 @@ class UserStatsTracker(commands.Cog):
     Attributes:
         bot: Экземпляр бота.
         stats_manager: Менеджер статистики сообщений/голоса.
-        activity_manager: Менеджер игровой активности (для wrapped).
         reactions_manager: Менеджер лидерборда реакций (для wrapped).
         voice_sessions: Активные голосовые сессии {user_id: момент старта (UTC)}.
     """
@@ -60,7 +55,6 @@ class UserStatsTracker(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot: commands.Bot = bot
         self.stats_manager = UserStatsDataManager()
-        self.activity_manager = ActivityDataManager()
         self.reactions_manager = TopReactionsDataManager()
         self.voice_sessions: dict[int, datetime] = {}
         self._pending_voice: dict[tuple[int, date], int] = {}
@@ -98,8 +92,6 @@ class UserStatsTracker(commands.Cog):
         except Exception as e:
             logger.warning(f"Не удалось финально сохранить голос при выгрузке: {e}")
         logger.info("Ког UserStatsTracker выгружен.")
-
-    # --- Трекинг голоса ---
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
@@ -259,8 +251,6 @@ class UserStatsTracker(commands.Cog):
             else:
                 self.voice_sessions.pop(user_id, None)
 
-    # --- Фоновые задачи ---
-
     @tasks.loop(seconds=300)
     async def periodic_voice_save(self) -> None:
         """Периодически сохраняет накопленное голосовое время активных сессий."""
@@ -321,8 +311,6 @@ class UserStatsTracker(commands.Cog):
     @wrapped_scheduler.before_loop
     async def _before_wrapped(self) -> None:
         await self.bot.wait_until_ready()
-
-    # --- Построение и отправка wrapped ---
 
     def _footnote(self) -> str | None:
         data_since = get_settings().user_stats.data_since
@@ -417,11 +405,8 @@ class UserStatsTracker(commands.Cog):
             scope=scope,
             year=year,
             month=month,
-            stats_mgr=self.stats_manager,
-            activity_mgr=self.activity_manager,
             reactions_mgr=self.reactions_manager,
             top_limit=settings.user_stats.top_limit,
-            footnote=self._footnote(),
             data_since=settings.user_stats.data_since,
             allowed_channel_ids=public_message_channel_ids(guild),
             excluded_message_ids=excluded,
@@ -516,8 +501,6 @@ class UserStatsTracker(commands.Cog):
                     personal = await build_personal_wrapped(
                         user_id=uid,
                         year=year,
-                        stats_mgr=self.stats_manager,
-                        activity_mgr=self.activity_manager,
                         reactions_mgr=self.reactions_manager,
                         footnote=self._footnote(),
                         data_since=cfg.data_since,
@@ -541,8 +524,6 @@ class UserStatsTracker(commands.Cog):
                     logger.exception("Ошибка доставки персонального Wrapped %s/%s", year, user_id)
                 await asyncio.sleep(cfg.dm_send_delay)
         logger.info(f"Персональный wrapped разослан: {sent} из {len(active_ids)} активных.")
-
-    # --- Команды ---
 
     @commands.hybrid_command(  # type: ignore[arg-type]
         name="wrapped", description="[Админ] Персональный итог года (картинкой)."
@@ -569,8 +550,6 @@ class UserStatsTracker(commands.Cog):
         personal = await build_personal_wrapped(
             user_id=target.id,
             year=target_year,
-            stats_mgr=self.stats_manager,
-            activity_mgr=self.activity_manager,
             reactions_mgr=self.reactions_manager,
             footnote=self._footnote(),
             data_since=get_settings().user_stats.data_since,

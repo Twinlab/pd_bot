@@ -33,13 +33,9 @@ def mock_member():
 
 @pytest.fixture
 def lastmatch_cog(mock_bot):
-    """Создает экземпляр LastMatchCog с замоканным LinksDataManager."""
-    with patch("cogs.lastmatch.LinksDataManager") as mock_mgr_cls:
-        mock_mgr = MagicMock()
-        mock_mgr.get_links = AsyncMock()
-        mock_mgr_cls.return_value = mock_mgr
-        cog = LastMatchCog(mock_bot)
-    return cog
+    """Создаёт ког с подменой хранилища игровых привязок."""
+    with patch("cogs.lastmatch.ProfileAccountsDataManager", autospec=True):
+        return LastMatchCog(mock_bot)
 
 
 class TestLastMatchCogInit:
@@ -49,7 +45,6 @@ class TestLastMatchCogInit:
         """Тест корректной инициализации кога."""
         assert isinstance(lastmatch_cog, LastMatchCog)
         assert lastmatch_cog.bot == mock_bot
-        # LinksDataManager должен быть создан прямо в коге — без обращений к bot.get_cog().
         assert lastmatch_cog.links_manager is not None
 
     def test_lastmatch_cog_registers_commands(self, lastmatch_cog):
@@ -63,8 +58,8 @@ class TestLastMatchCommand:
 
     @pytest.mark.asyncio
     async def test_lastmatch_links_manager_exception(self, lastmatch_cog, mock_context):
-        """Тест обработки исключения при вызове links_manager.get_links."""
-        lastmatch_cog.links_manager.get_links.side_effect = Exception("Database error")
+        """Тест обработки исключения при вызове links_manager.get_dota_ids."""
+        lastmatch_cog.links_manager.get_dota_ids.side_effect = Exception("Database error")
 
         with patch("cogs.lastmatch.safe_send_error", new_callable=AsyncMock) as mock_safe_send:
             await lastmatch_cog.lastmatch.callback(lastmatch_cog, mock_context)
@@ -76,30 +71,35 @@ class TestLastMatchCommand:
     @pytest.mark.asyncio
     async def test_lastmatch_successful_self(self, lastmatch_cog, mock_context):
         """Тест успешного выполнения команды для себя."""
-        lastmatch_cog.links_manager.get_links.return_value = [12345, 67890]
+        lastmatch_cog.links_manager.get_dota_ids.return_value = [12345, 67890]
 
         with patch("cogs.lastmatch.handle_lastmatch", new_callable=AsyncMock) as mock_handle:
             await lastmatch_cog.lastmatch.callback(lastmatch_cog, mock_context)
 
             mock_context.defer.assert_called_once()
+            lastmatch_cog.links_manager.get_dota_ids.assert_awaited_once_with(
+                mock_context.author.id
+            )
             mock_handle.assert_awaited_once_with(mock_context, [12345, 67890], None)
 
     @pytest.mark.asyncio
-    async def test_lastmatch_successful_other_member(self, lastmatch_cog, mock_context, mock_member):
+    async def test_lastmatch_successful_other_member(
+        self, lastmatch_cog, mock_context, mock_member
+    ):
         """Тест успешного выполнения команды для другого пользователя."""
-        lastmatch_cog.links_manager.get_links.return_value = [54321]
+        lastmatch_cog.links_manager.get_dota_ids.return_value = [54321]
 
         with patch("cogs.lastmatch.handle_lastmatch", new_callable=AsyncMock) as mock_handle:
             await lastmatch_cog.lastmatch.callback(lastmatch_cog, mock_context, mock_member)
 
             mock_context.defer.assert_called_once()
-            lastmatch_cog.links_manager.get_links.assert_awaited_once_with(mock_member.id)
+            lastmatch_cog.links_manager.get_dota_ids.assert_awaited_once_with(mock_member.id)
             mock_handle.assert_awaited_once_with(mock_context, [54321], mock_member)
 
     @pytest.mark.asyncio
     async def test_lastmatch_empty_links_list(self, lastmatch_cog, mock_context):
         """Тест когда список привязок пуст."""
-        lastmatch_cog.links_manager.get_links.return_value = []
+        lastmatch_cog.links_manager.get_dota_ids.return_value = []
 
         with patch("cogs.lastmatch.handle_lastmatch", new_callable=AsyncMock) as mock_handle:
             await lastmatch_cog.lastmatch.callback(lastmatch_cog, mock_context)

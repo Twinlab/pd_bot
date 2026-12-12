@@ -1,9 +1,4 @@
-"""Менеджер данных статистики сообщений и голосовой активности (Tortoise ORM).
-
-Зеркалит паттерн :mod:`utils.activity_data_manager`, но работает с унифицированными
-таблицами ``DailyUserStats`` / ``MonthlyUserStats``, где в одной строке лежат и
-счётчик сообщений, и накопленные «умные» голосовые секунды.
-"""
+"""Дневной и месячный учёт сообщений и времени в голосовых каналах."""
 
 import logging
 from collections import defaultdict
@@ -50,13 +45,7 @@ class UserStatsDataManager:
         voice_seconds: int,
         target_date: date | None = None,
     ) -> None:
-        """Атомарно прибавляет дельту к дневной строке, создавая её при отсутствии.
-
-        Защищено от race condition тем же приёмом, что и
-        :meth:`ActivityDataManager.update_activity`: сначала ``update`` через
-        F-выражение, при отсутствии строки — ``create``, а на конкурентный
-        ``IntegrityError`` повторяем ``update``.
-        """
+        """Атомарно прибавляет сообщения и голосовые секунды к дневной записи."""
         if messages <= 0 and voice_seconds <= 0:
             return
 
@@ -77,6 +66,7 @@ class UserStatsDataManager:
                         voice_seconds=voice_seconds,
                     )
                 except IntegrityError:
+                    # Между UPDATE и INSERT другой вызов мог создать ту же строку.
                     await DailyUserStats.filter(
                         discord_user_id=user_id, date=target_date_str
                     ).update(
@@ -106,24 +96,6 @@ class UserStatsDataManager:
             target_date=target_date,
         )
 
-    async def get_daily_totals(self, target_date: date) -> dict[int, UserTotals]:
-        """Возвращает статистику всех пользователей за указанную дату."""
-        target_str = target_date.isoformat()
-        result: dict[int, UserTotals] = {}
-        try:
-            rows = await DailyUserStats.filter(date=target_str)
-            for row in rows:
-                if row.messages <= 0 and row.voice_seconds <= 0:
-                    continue
-                result[row.discord_user_id] = UserTotals(
-                    user_id=row.discord_user_id,
-                    messages=row.messages,
-                    voice_seconds=row.voice_seconds,
-                )
-        except Exception as e:
-            logger.error(f"Ошибка get_daily_totals за {target_str}: {e}", exc_info=True)
-        return result
-
     async def get_pending_daily_dates(self, before_date: date) -> list[date]:
         """Возвращает дневные даты, которые ещё не перенесены в месячную таблицу."""
         try:
@@ -145,11 +117,7 @@ class UserStatsDataManager:
         return sorted(set(pending_dates))
 
     async def get_daily_totals_by_prefix(self, prefix: str) -> dict[int, UserTotals]:
-        """Агрегирует дневные строки, чья дата начинается с ``prefix`` (YYYY или YYYY-MM).
-
-        Нужно, чтобы подмешать ещё не перенесённые в помесячную таблицу дни при
-        построении wrapped за текущий/недавний период.
-        """
+        """Суммирует неперенесённые дневные записи по префиксу даты YYYY или YYYY-MM."""
         acc: dict[int, list[int]] = defaultdict(lambda: [0, 0])
         try:
             rows = await DailyUserStats.filter(date__startswith=prefix)
@@ -166,7 +134,7 @@ class UserStatsDataManager:
 
     @staticmethod
     def merge_totals(*dicts: dict[int, UserTotals]) -> dict[int, UserTotals]:
-        """Складывает несколько словарей тоталов в один по user_id."""
+        """Суммирует показатели каждого пользователя из нескольких источников."""
         acc: dict[int, list[int]] = defaultdict(lambda: [0, 0])
         for d in dicts:
             for uid, totals in d.items():
@@ -233,11 +201,7 @@ class UserStatsDataManager:
             return False
 
     async def get_monthly_totals(self, year: int, month: int) -> dict[int, UserTotals]:
-        """Возвращает статистику всех пользователей за месяц из помесячной таблицы.
-
-        Не подмешивает текущий день — для wrapped это вызывается по уже закрытым
-        периодам. Текущий день при необходимости докидывается на стороне вызова.
-        """
+        """Возвращает итоги всех пользователей из месячной таблицы."""
         result: dict[int, UserTotals] = {}
         try:
             rows = await MonthlyUserStats.filter(year=year, month=month)
@@ -254,12 +218,7 @@ class UserStatsDataManager:
         return result
 
     async def get_yearly_totals(self, year: int) -> dict[int, UserTotals]:
-        """Возвращает суммарную статистику всех пользователей за год.
-
-        Суммирует помесячные строки за год. Текущий незакрытый месяц/день в неё
-        попадёт только после очередного переноса, поэтому свежий день при
-        необходимости докидывается на стороне вызова.
-        """
+        """Суммирует месячные записи за год по каждому пользователю."""
         acc: dict[int, list[int]] = defaultdict(lambda: [0, 0])
         try:
             rows = (
@@ -315,50 +274,3 @@ class UserStatsDataManager:
             for uid, (m, v) in acc.items()
             if m > 0 or v > 0
         }
-
-    async def get_user_monthly(self, user_id: int, year: int, month: int) -> UserTotals:
-        """Возвращает суммарную статистику одного пользователя за месяц.
-
-        Берёт данные только из помесячной таблицы. Ещё не перенесённый текущий
-        день/месяц при необходимости докидывается на стороне вызова через
-        :meth:`get_daily_totals_by_prefix`.
-        """
-        messages = 0
-        voice = 0
-        try:
-            rows = await MonthlyUserStats.filter(discord_user_id=user_id, year=year, month=month)
-            for row in rows:
-                messages += row.messages
-                voice += row.voice_seconds
-        except Exception as e:
-            logger.error(
-                f"Ошибка get_user_monthly для {user_id} за {year}-{month:02d}: {e}", exc_info=True
-            )
-        return UserTotals(user_id=user_id, messages=messages, voice_seconds=voice)
-
-    async def get_user_yearly(self, user_id: int, year: int) -> UserTotals:
-        """Возвращает суммарную статистику одного пользователя за год."""
-        messages = 0
-        voice = 0
-        try:
-            rows = await MonthlyUserStats.filter(discord_user_id=user_id, year=year)
-            for row in rows:
-                messages += row.messages
-                voice += row.voice_seconds
-        except Exception as e:
-            logger.error(f"Ошибка get_user_yearly для {user_id} за {year}: {e}", exc_info=True)
-        return UserTotals(user_id=user_id, messages=messages, voice_seconds=voice)
-
-    @staticmethod
-    def top_by_messages(totals: dict[int, UserTotals], limit: int) -> list[UserTotals]:
-        """Сортирует пользователей по числу сообщений (по убыванию)."""
-        ranked = [t for t in totals.values() if t.messages > 0]
-        ranked.sort(key=lambda t: t.messages, reverse=True)
-        return ranked[:limit]
-
-    @staticmethod
-    def top_by_voice(totals: dict[int, UserTotals], limit: int) -> list[UserTotals]:
-        """Сортирует пользователей по голосовому времени (по убыванию)."""
-        ranked = [t for t in totals.values() if t.voice_seconds > 0]
-        ranked.sort(key=lambda t: t.voice_seconds, reverse=True)
-        return ranked[:limit]

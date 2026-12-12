@@ -1,14 +1,7 @@
-"""Рендер карточек последнего матча (CS2 и Dota 2) средствами Pillow.
+"""Рендер карточек CS2 и Dota 2 размером 1080×1080 в Pillow.
 
-Карточка — квадрат 1080×1080: фоновый арт (сплеш карты / рендер героя) с
-затемнением, сверху «результат во главе» (VICTORY/DEFEAT настоящим цветом + счёт),
-крупный вердикт-комментарий, число-якорь (Rating/KDA), сетка статов и круглый аватар.
-Для CS — плитки W/L по последним матчам; для Dota — ряд иконок предметов.
-Лейблы английские (универсально); вердикт-комментарий передаётся как есть.
-
-Шрифт — забандленный Montserrat из ``utils/wrapped/assets/fonts`` (кириллица). Семья к
-wrapped-постерам (:mod:`utils.wrapped.render`), но здесь чистый Pillow ради
-попиксельной вёрстки. Функции синхронные и блокирующие — звать через ``asyncio.to_thread``.
+Рендер синхронный. Обработчики Discord вызывают его через ``asyncio.to_thread``,
+чтобы не задерживать обработку событий.
 """
 
 import logging
@@ -61,7 +54,7 @@ def _font(weight: str, size: int) -> ImageFont.FreeTypeFont:
 
 
 def _cover(im: Image.Image, w: int, h: int) -> Image.Image:
-    """Масштабирует с сохранением пропорций и центр-кропом под бокс ``w×h`` (как CSS cover)."""
+    """Масштабирует изображение без искажений и обрезает по центру до размера ``w×h``."""
     if im.width == 0 or im.height == 0:
         return im.resize((w, h))
     src, dst = im.width / im.height, w / h
@@ -75,7 +68,7 @@ def _cover(im: Image.Image, w: int, h: int) -> Image.Image:
 
 
 def _circle(data: bytes, size: int) -> Image.Image | None:
-    """Круглый RGBA-кроп картинки диаметром ``size`` (None при битых байтах)."""
+    """Вырезает круг диаметром ``size`` или возвращает None при ошибке декодирования."""
     try:
         im = Image.open(BytesIO(data)).convert("RGBA")
     except Exception:
@@ -104,7 +97,7 @@ def _fallback_avatar(label: str, size: int) -> Image.Image:
 
 
 def _avatar(data: bytes | None, label: str, size: int) -> Image.Image:
-    """Круглый аватар из байтов, либо буквенная заглушка — но всегда что-то рисуем."""
+    """Подставляет первую букву имени, если аватар недоступен."""
     if data:
         circle = _circle(data, size)
         if circle is not None:
@@ -123,7 +116,7 @@ def _vgrad(a_top: int, a_bot: int) -> Image.Image:
 
 
 def _background(art: bytes | None, accent: tuple[int, int, int]) -> Image.Image:
-    """Собирает фон: арт «cover» → затемнение → нижне-тяжёлый градиент → тон результата."""
+    """Затемняет фон и добавляет оттенок победы или поражения."""
     base = Image.new("RGBA", (W, H), (*BG, 255))
     if art:
         try:
@@ -151,7 +144,7 @@ def _text(
 def _fit_font(
     draw: ImageDraw.ImageDraw, text: str, weight: str, max_size: int, min_size: int, max_width: int
 ) -> ImageFont.FreeTypeFont:
-    """Подбирает максимальный размер начертания, при котором ``text`` влезает в ``max_width``."""
+    """Подбирает максимальный размер шрифта, при котором текст помещается в ``max_width``."""
     size = max_size
     while size > min_size:
         font = _font(weight, size)
@@ -180,7 +173,7 @@ def _draw_header(
     accent: tuple[int, int, int],
     portrait: Image.Image,
 ) -> None:
-    """Шапка: результат+счёт, крупный вердикт, строка идентичности, круглый аватар справа."""
+    """Рисует результат матча, счёт, комментарий и данные игрока."""
     size = portrait.width
     img.alpha_composite(portrait, (W - M - size, 52))
     draw.ellipse((W - M - size, 52, W - M, 52 + size), outline=(255, 255, 255, 70), width=3)
@@ -225,7 +218,7 @@ def _item_slot(
     item: ItemImage | None,
     ring: bool = False,
 ) -> None:
-    """Слот предмета: подложка, иконка «cover» со скруглением, опциональное кольцо нейтралки."""
+    """Рисует ячейку предмета и выделяет нейтральный предмет кольцом."""
     _rounded(draw, (x, y, x + w, y + h), 10, (255, 255, 255, 18))
     if item is not None and item.image:
         try:
@@ -267,14 +260,7 @@ def _finish(img: Image.Image) -> bytes:
 
 
 def render_cs_card(data: CsCardData) -> bytes:
-    """Рендерит карточку последнего матча CS2 в PNG-байты.
-
-    Args:
-        data: Готовые к отрисовке значения и байты картинок (см. :class:`CsCardData`).
-
-    Returns:
-        PNG-байты карточки 1080×1080.
-    """
+    """Возвращает карточку матча CS2 в формате PNG."""
     accent = WIN if data.is_victory else LOSS
     img = _background(data.map_bg, accent)
     draw = ImageDraw.Draw(img)
@@ -300,7 +286,6 @@ def render_cs_card(data: CsCardData) -> bytes:
 
     _draw_anchor(draw, "RATING", data.rating_str, WIN if data.rating_is_good else TEXT)
 
-    # Хедлайн-ряд: справа от рейтинга — форма по последним матчам плитками W/L.
     recent_x = 600
     _text(draw, (recent_x, 300), "RECENT", _font("semibold", 26), MUTED)
     _recent_tiles(draw, recent_x, 342, data.recent_results)
@@ -329,14 +314,7 @@ def render_cs_card(data: CsCardData) -> bytes:
 
 
 def render_dota_card(data: DotaCardData) -> bytes:
-    """Рендерит карточку последнего матча Dota 2 в PNG-байты.
-
-    Args:
-        data: Готовые к отрисовке значения и байты картинок (см. :class:`DotaCardData`).
-
-    Returns:
-        PNG-байты карточки 1080×1080.
-    """
+    """Возвращает карточку матча Dota 2 в формате PNG."""
     accent = WIN if data.is_victory else LOSS
     img = _background(data.hero_bg, accent)
     draw = ImageDraw.Draw(img)

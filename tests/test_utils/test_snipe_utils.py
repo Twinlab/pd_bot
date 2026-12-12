@@ -22,19 +22,17 @@ class TestSnipeCache:
         """Тест прямого манипулирования кэшем."""
         # Очищаем кэш
         snipe_utils.snipe_cache.clear()
-        
-        # Добавляем тестовые данные
+
         test_data = {
             "content": "Test message",
             "author_name": "Test User",
             "timestamp": datetime.now()
         }
         snipe_utils.snipe_cache["123"] = test_data
-        
-        # Проверяем что данные сохранились
+
         assert "123" in snipe_utils.snipe_cache
         assert snipe_utils.snipe_cache["123"]["content"] == "Test message"
-        
+
         # Очищаем после теста
         snipe_utils.snipe_cache.clear()
 
@@ -53,7 +51,6 @@ class TestSaveDeletedMessage:
     @pytest.mark.asyncio
     async def test_save_deleted_message_with_content(self):
         """Тест сохранения сообщения с текстом."""
-        # Создаем мок сообщения
         mock_message = MagicMock(spec=discord.Message)
         mock_message.author.bot = False
         mock_message.content = "Test message content"
@@ -66,7 +63,6 @@ class TestSaveDeletedMessage:
 
         await save_deleted_message(mock_message)
 
-        # Проверяем что сообщение сохранилось
         assert "123456" in snipe_utils.snipe_cache
         saved_data = snipe_utils.snipe_cache["123456"]
         assert saved_data["content"] == "Test message content"
@@ -79,7 +75,6 @@ class TestSaveDeletedMessage:
     @pytest.mark.asyncio
     async def test_save_deleted_message_with_attachments(self):
         """Тест сохранения сообщения с вложениями."""
-        # Создаем мок вложения
         mock_attachment = MagicMock(spec=discord.Attachment)
         mock_attachment.url = "https://example.com/image.png"
         mock_attachment.filename = "image.png"
@@ -88,7 +83,6 @@ class TestSaveDeletedMessage:
         mock_attachment.width = 800
         mock_attachment.height = 600
 
-        # Создаем мок сообщения
         mock_message = MagicMock(spec=discord.Message)
         mock_message.author.bot = False
         mock_message.content = "Check this image!"
@@ -102,14 +96,13 @@ class TestSaveDeletedMessage:
 
         await save_deleted_message(mock_message)
 
-        # Проверяем что сообщение сохранилось
         assert "123456" in snipe_utils.snipe_cache
         saved_data = snipe_utils.snipe_cache["123456"]
         assert saved_data["content"] == "Check this image!"
         assert saved_data["author_avatar"] == "https://example.com/default.png"
         assert saved_data["has_attachments"] is True
         assert len(saved_data["attachments"]) == 1
-        
+
         attachment_data = saved_data["attachments"][0]
         assert attachment_data["url"] == "https://example.com/image.png"
         assert attachment_data["filename"] == "image.png"
@@ -129,7 +122,6 @@ class TestSaveDeletedMessage:
 
         await save_deleted_message(mock_message)
 
-        # Проверяем что сообщение НЕ сохранилось
         assert "123456" not in snipe_utils.snipe_cache
 
     @pytest.mark.asyncio
@@ -143,7 +135,6 @@ class TestSaveDeletedMessage:
 
         await save_deleted_message(mock_message)
 
-        # Проверяем что сообщение НЕ сохранилось
         assert "123456" not in snipe_utils.snipe_cache
 
     @pytest.mark.asyncio
@@ -154,7 +145,7 @@ class TestSaveDeletedMessage:
         mock_message.author.bot = False
         mock_message.content = "Test message"
         mock_message.attachments = []
-        
+
         # Настраиваем channel так чтобы доступ к id вызвал ошибку
         mock_channel = MagicMock()
         type(mock_channel).id = property(lambda self: 1/0)
@@ -162,7 +153,7 @@ class TestSaveDeletedMessage:
 
         with patch('utils.snipe_utils.logger') as mock_logger:
             await save_deleted_message(mock_message)
-            
+
             # Проверяем что ошибка была залогирована
             mock_logger.error.assert_called_once()
             assert "Ошибка при сохранении удаленного сообщения" in mock_logger.error.call_args[0][0]
@@ -209,11 +200,10 @@ class TestShowSnipedMessage:
 
         await show_sniped_message(mock_ctx)
 
-        # Проверяем что send был вызван с эмбедом
         mock_ctx.send.assert_called_once()
         call_args = mock_ctx.send.call_args
         assert 'embed' in call_args.kwargs
-        
+
         embed = call_args.kwargs['embed']
         assert embed.description == "Test message content"
         assert embed.author.name == "Test User"
@@ -249,10 +239,9 @@ class TestShowSnipedMessage:
 
         call_args = mock_ctx.send.call_args
         embed = call_args.kwargs['embed']
-        
-        # Проверяем что изображение установлено
+
         assert embed.image.url == "https://example.com/image.png"
-        
+
         # Проверяем поле с вложениями
         assert len(embed.fields) == 1
         assert embed.fields[0].name == "Вложения"
@@ -288,7 +277,7 @@ class TestShowSnipedMessage:
 
         call_args = mock_ctx.send.call_args
         embed = call_args.kwargs['embed']
-        
+
         # Проверяем что добавлено описание для изображения без текста
         assert embed.description == "*Сообщение содержало только изображение*"
 
@@ -313,13 +302,13 @@ class TestShowSnipedMessage:
         with patch('utils.snipe_utils.logger') as mock_logger:
             # Настраиваем send так чтобы первый вызов упал, а второй прошел
             mock_ctx.send = AsyncMock(side_effect=[Exception("Discord API error"), None])
-            
+
             await show_sniped_message(mock_ctx)
-            
+
             # Проверяем что ошибка была залогирована
             mock_logger.error.assert_called_once()
             assert "Ошибка при отображении удаленного сообщения" in mock_logger.error.call_args[0][0]
-            
+
             # Проверяем что было два вызова send (второй с сообщением об ошибке)
             assert mock_ctx.send.call_count == 2
             error_call = mock_ctx.send.call_args_list[1]
@@ -360,7 +349,6 @@ class TestSnipeUtilsIntegration:
 
         await show_sniped_message(mock_ctx)
 
-        # Проверяем что сообщение было отображено корректно
         mock_ctx.send.assert_called_once()
         call_args = mock_ctx.send.call_args
         embed = call_args.kwargs['embed']

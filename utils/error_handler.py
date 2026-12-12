@@ -14,7 +14,6 @@ from utils.ui import colors
 
 logger = logging.getLogger("bot.utils.error_handler")
 
-# Словарь с пользовательскими сообщениями для разных типов ошибок
 ERROR_MESSAGES: dict[type, str] = {
     commands.MissingRequiredArgument: "Отсутствует обязательный аргумент: {error.param.name}",
     commands.BadArgument: "Неверный аргумент: {error}",
@@ -94,19 +93,10 @@ def get_incident_error_message(incident_id: str) -> str:
 
 
 def command_error_handler[F: Callable[..., Any]](func: F) -> F:
-    """Декоратор: ловит исключения внутри тела команды, логирует и отвечает пользователю.
+    """Перехватывает ошибки в теле команды и отправляет один ответ.
 
-    Семантика подобрана так, чтобы НЕ дублировать работу глобального
-    ``on_command_error`` из ``handlers/events.py``:
-
-    - Ошибки до входа в тело (parsing/check/cooldown) сюда не доходят —
-      их ловит ``on_command_error``.
-    - Ошибки внутри тела ловятся здесь, логируются со стеком, юзер получает
-      одно дружелюбное сообщение, исключение **проглатывается**. Иначе
-      discord.py обернёт его в ``CommandInvokeError`` и вторично дёрнет
-      ``on_command_error``, дав двойной лог и второй embed в чат.
-    - ``SystemExit`` / ``KeyboardInterrupt`` всё равно пробрасываем —
-      ими завершают процесс.
+    Повторное исключение вызвало бы ещё один ответ из глобального обработчика.
+    Ошибки разбора аргументов и проверки прав до входа в команду обрабатываются отдельно.
     """
 
     @functools.wraps(func)
@@ -158,19 +148,9 @@ def command_error_handler[F: Callable[..., Any]](func: F) -> F:
 
 
 def get_error_message(error: Exception) -> str:
-    """
-    Возвращает пользовательское сообщение об ошибке.
-
-    Args:
-        error: Объект ошибки.
-
-    Returns:
-        Сообщение об ошибке.
-    """
-    # Если это ошибка вызова команды, получаем оригинальную ошибку
+    """Подбирает сообщение по исходной ошибке, даже если discord.py обернул её."""
     error = _unwrap_error(error)
 
-    # Ищем сообщение в словаре ERROR_MESSAGES
     for error_type, message_template in ERROR_MESSAGES.items():
         if isinstance(error, error_type):
             try:
@@ -191,14 +171,16 @@ async def safe_send(
     view: discord.ui.View | discord.ui.LayoutView | None = None,
     allowed_mentions: discord.AllowedMentions | None = None,
 ) -> discord.Message | None:
-    """
-    Безопасно отправляет сообщение, учитывая тип контекста (Context или Interaction).
+    """Отправляет ответ на команду или взаимодействие Discord.
 
     Args:
         ctx: Контекст команды или взаимодействие.
         content: Текст сообщения.
-        embed: Эмбед для отправки.
-        ephemeral: Отправить как эфемерное сообщение (только для Interaction).
+        embed: Вложенная карточка Discord.
+        ephemeral: Показывать ответ только автору взаимодействия.
+        delete_after: Задержка удаления в секундах при отправке через Context.
+        view: Компоненты сообщения. Для Components V2 текст и embed задавать нельзя.
+        allowed_mentions: Разрешённые упоминания.
 
     Returns:
         Отправленное сообщение или None в случае ошибки.
@@ -215,7 +197,6 @@ async def safe_send(
             payload["allowed_mentions"] = allowed_mentions
         if isinstance(ctx, discord.Interaction):
             if ctx.response.is_done():
-                # Используем cast для явного приведения типа
                 followup_msg = cast(
                     discord.Message,
                     await ctx.followup.send(**payload, ephemeral=ephemeral),
@@ -223,19 +204,17 @@ async def safe_send(
                 return followup_msg
             else:
                 await ctx.response.send_message(**payload, ephemeral=ephemeral)
-                # Используем cast для явного приведения типа
                 response_msg = cast(discord.Message, await ctx.original_response())
                 return response_msg
         else:
-            # ``ephemeral`` для prefix-команд discord.py молча игнорирует, а для
-            # hybrid-слэша делает ответ эфемерным — поэтому пробрасываем всегда.
+            # Discord учитывает ephemeral только при slash-вызове гибридной команды.
             return await ctx.send(**payload, delete_after=delete_after, ephemeral=ephemeral)
     except Exception as e:
         logger.error(f"Ошибка при отправке сообщения: {e}", exc_info=True)
         return None
 
 
-# Штатные ошибки app-команд: пользователю шлём текст, но НЕ валим стек в лог.
+# Ожидаемые ошибки не требуют кода инцидента и записи стека.
 _KNOWN_APP_ERRORS = (
     app_commands.CheckFailure,
     app_commands.CommandOnCooldown,
@@ -248,12 +227,7 @@ async def handle_app_command_error(
     interaction: discord.Interaction,
     error: app_commands.AppCommandError,
 ) -> None:
-    """Глобальный обработчик ошибок slash-команд (``CommandTree.on_error``).
-
-    Незнакомые баги логируются со стеком; пользователю в любом случае уходит
-    эфемерный embed с дружелюбным текстом из :data:`ERROR_MESSAGES`. Отвечаем
-    через ``followup``, если интеракция уже была отвечена/отложена.
-    """
+    """Отвечает на ошибку slash-команды лично и связывает внутренний сбой с записью в логе."""
     incident_id: str | None = None
     if not isinstance(error, _KNOWN_APP_ERRORS):
         incident_id = new_incident_id()
@@ -293,16 +267,7 @@ async def handle_app_command_error(
 async def safe_send_error(
     ctx: commands.Context | discord.Interaction, error_message: str
 ) -> discord.Message | None:
-    """
-    Безопасно отправляет сообщение об ошибке.
-
-    Args:
-        ctx: Контекст команды или взаимодействие.
-        error_message: Сообщение об ошибке.
-
-    Returns:
-        Отправленное сообщение или None в случае ошибки.
-    """
+    """Отправляет карточку ошибки и возвращает сообщение или None при сбое отправки."""
     embed = discord.Embed(
         title="❌ Ошибка",
         description=error_message,

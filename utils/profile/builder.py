@@ -9,8 +9,7 @@ from typing import Literal
 
 from config import get_settings
 from utils.activity_data_manager import ActivityDataManager
-from utils.cs_links_data_manager import CsLinksDataManager
-from utils.links_data_manager import LinksDataManager
+from utils.profile_accounts_data_manager import ProfileAccountsDataManager
 from utils.time_utils import MOSCOW_TZ
 from utils.top_reactions_data_manager import (
     AuthorLeaderboardEntry,
@@ -152,14 +151,12 @@ class ProfileStatsBuilder:
         activity_manager: ActivityDataManager | None = None,
         user_stats_manager: UserStatsDataManager | None = None,
         reactions_manager: TopReactionsDataManager | None = None,
-        links_manager: LinksDataManager | None = None,
-        cs_links_manager: CsLinksDataManager | None = None,
+        links_manager: ProfileAccountsDataManager | None = None,
     ) -> None:
         self.activity_manager = activity_manager or ActivityDataManager()
         self.user_stats_manager = user_stats_manager or UserStatsDataManager()
         self.reactions_manager = reactions_manager or TopReactionsDataManager()
-        self.links_manager = links_manager or LinksDataManager()
-        self.cs_links_manager = cs_links_manager or CsLinksDataManager()
+        self.links_manager = links_manager or ProfileAccountsDataManager()
 
     @staticmethod
     def _merge_games(*parts: dict[str, int]) -> dict[str, int]:
@@ -324,8 +321,8 @@ class ProfileStatsBuilder:
     async def build_accounts(self, user_id: int) -> ProfileAccounts:
         """Возвращает только сохранённые локальные игровые привязки."""
         dota_ids, faceit_links = await asyncio.gather(
-            self.links_manager.get_links(user_id),
-            self.cs_links_manager.get_links(user_id),
+            self.links_manager.get_dota_ids(user_id),
+            self.links_manager.get_faceit_links(user_id),
         )
         return ProfileAccounts(
             dota_ids=tuple(dota_ids),

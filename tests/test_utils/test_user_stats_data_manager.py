@@ -39,24 +39,6 @@ class TestStaticHelpers:
         assert merged[2].messages == 5
         assert merged[3].voice_seconds == 200
 
-    def test_top_by_messages(self):
-        totals = {
-            1: UserTotals(1, 10, 0),
-            2: UserTotals(2, 50, 0),
-            3: UserTotals(3, 0, 100),
-        }
-        top = UserStatsDataManager.top_by_messages(totals, 2)
-        assert [t.user_id for t in top] == [2, 1]
-
-    def test_top_by_voice(self):
-        totals = {
-            1: UserTotals(1, 0, 30),
-            2: UserTotals(2, 0, 90),
-            3: UserTotals(3, 5, 0),
-        }
-        top = UserStatsDataManager.top_by_voice(totals, 5)
-        assert [t.user_id for t in top] == [2, 1]
-
 
 class TestIncrement:
     """Тесты атомарного инкремента дневной строки."""
@@ -142,30 +124,29 @@ class TestPendingDailyDates:
             assert await manager.get_pending_daily_dates(date(2026, 8, 20)) == []
 
 
-class TestUserMonthly:
-    """Тесты выборки тоталов одного пользователя за месяц."""
+class TestMonthlyTotals:
+    """Сводка профиля исключает пустые строки и сохраняет оба вида активности."""
 
-    @pytest.mark.asyncio
-    async def test_sums_monthly_rows(self, manager):
+    async def test_monthly_totals(self, manager):
         rows = [
-            SimpleNamespace(messages=10, voice_seconds=120),
-            SimpleNamespace(messages=5, voice_seconds=80),
+            SimpleNamespace(discord_user_id=1, messages=10, voice_seconds=120),
+            SimpleNamespace(discord_user_id=2, messages=0, voice_seconds=80),
+            SimpleNamespace(discord_user_id=3, messages=0, voice_seconds=0),
         ]
         with patch(
             "utils.user_stats_data_manager.MonthlyUserStats.filter",
             return_value=_AwaitableRows(rows),
-        ):
-            totals = await manager.get_user_monthly(123, 2026, 5)
-        assert totals == UserTotals(user_id=123, messages=15, voice_seconds=200)
+        ) as query:
+            totals = await manager.get_monthly_totals(2026, 5)
+        query.assert_called_once_with(year=2026, month=5)
+        assert totals == {1: UserTotals(1, 10, 120), 2: UserTotals(2, 0, 80)}
 
-    @pytest.mark.asyncio
-    async def test_no_data_returns_zero(self, manager):
+    async def test_no_data_returns_empty_mapping(self, manager):
         with patch(
             "utils.user_stats_data_manager.MonthlyUserStats.filter",
             return_value=_AwaitableRows([]),
         ):
-            totals = await manager.get_user_monthly(999, 2026, 5)
-        assert totals == UserTotals(user_id=999, messages=0, voice_seconds=0)
+            assert await manager.get_monthly_totals(2026, 5) == {}
 
 
 class TestAllTimeTotals:

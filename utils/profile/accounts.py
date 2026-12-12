@@ -12,7 +12,7 @@ import aiohttp
 
 from config.settings import BotSettings
 from utils.cs_api import FaceitNonRetryable, FaceitNotFound, FaceitRateLimited, faceit_get
-from utils.dota_api import get_cached_response, save_to_cache
+from utils.game_api import get_cached_response, save_to_cache
 from utils.profile_accounts_data_manager import (
     AccountGame,
     AccountLinkError,

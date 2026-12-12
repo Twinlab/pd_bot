@@ -1,13 +1,6 @@
-"""Ког для выдачи ролей через persistent-кнопки под сообщением.
+"""Выдача и снятие ролей через кнопки, доступные после перезапуска бота.
 
-Администратор создаёт сообщение (``/setup_role_message``) и привязывает к нему
-роли (``/role_assign``); каждая роль получает кнопку-переключатель. Нажатие
-выдаёт или снимает роль. Кнопки используют ``DynamicItem`` (``role_id`` зашит в
-``custom_id``), поэтому переживают рестарт бота после единственной регистрации
-``bot.add_dynamic_items`` в :meth:`cog_load`.
-
-Привязки хранятся в БД (эмодзи, роль, описание); системная запись с
-``role_id == 0`` помечает само ролевое сообщение и в кнопки не попадает.
+Служебная запись с ``role_id == 0`` хранит канал и ID самого сообщения.
 """
 
 import logging
@@ -47,10 +40,8 @@ class RoleReactionCog(commands.Cog):
         """
         self.bot = bot
         self.data_manager = RoleReactionDataManager()
-        self.message_cache: dict[
-            int, tuple[int, int]
-        ] = {}  # Кеш для хранения ID сообщений с реакциями {guild_id: (channel_id, message_id)}
-        self._migrated = False  # Перерисовку на кнопки делаем один раз за процесс
+        self.message_cache: dict[int, tuple[int, int]] = {}  # guild_id → (channel_id, message_id)
+        self._migrated = False
 
     async def cog_load(self) -> None:
         """Регистрирует persistent-кнопки ролей.
@@ -156,7 +147,7 @@ class RoleReactionCog(commands.Cog):
 
         try:
             await message.edit(content=content, view=view)
-            # Снимаем легаси эмодзи-реакции, оставшиеся от старой схемы выдачи ролей.
+            # На сообщениях из старой версии бота могли остаться реакции для выдачи ролей.
             if message.reactions:
                 try:
                     await message.clear_reactions()
@@ -181,15 +172,13 @@ class RoleReactionCog(commands.Cog):
         Канал берется из конфигурации (`ROLE_REACTION_DEFAULT_CHANNEL_ID`) или используется текущий.
         Это сообщение будет обновляться при добавлении новых ролей.
         """
-        # Получаем ID канала из конфига или используем текущий
         default_channel_id_str = str(self.bot.settings.channels.role_reactions_default)
-        target_channel = ctx.channel  # По умолчанию текущий
+        target_channel = ctx.channel
 
         try:
             target_channel_id_int = int(default_channel_id_str)
             specified_channel = self.bot.get_channel(target_channel_id_int)
             if specified_channel:
-                # Используем аннотацию типа для указания mypy, что тип совместим
                 target_channel = specified_channel  # type: ignore
                 logger.info(
                     f"Используется канал {target_channel.id} из конфигурации "
@@ -207,7 +196,6 @@ class RoleReactionCog(commands.Cog):
             )
 
         try:
-            # Проверяем, существует ли уже сообщение для этого сервера
             existing_message = await self.data_manager.get_message_info(ctx.guild.id)
             if existing_message:
                 old_channel_id, message_id = existing_message
@@ -219,14 +207,10 @@ class RoleReactionCog(commands.Cog):
                 )
                 return
 
-            # Отправляем начальное сообщение в определенный ранее target_channel
             message = await target_channel.send(ROLE_MESSAGE_INTRO)
-
-            # Сохраняем информацию о сообщении в кеше
             self.message_cache[ctx.guild.id] = (target_channel.id, message.id)
 
-            # Сохраняем информацию о сообщении в базе данных
-            # Используем специальный эмодзи, который не будет удален
+            # Нулевой ID резервирует сообщение до добавления первой роли.
             await self.data_manager.add_role_reaction(
                 ctx.guild.id,
                 target_channel.id,
@@ -236,7 +220,6 @@ class RoleReactionCog(commands.Cog):
                 "Системная запись - не удалять",
             )
 
-            # Подтверждаем создание сообщения
             await safe_send(
                 ctx,
                 f"Сообщение для получения ролей создано в канале <#{target_channel.id}>. "
@@ -277,7 +260,6 @@ class RoleReactionCog(commands.Cog):
         emoji: Эмодзи, который нужно нажать для получения роли.
         description: Описание роли.
         """
-        # Проверяем, существует ли сообщение с реакциями для этого сервера
         message_info = await self.data_manager.get_message_info(interaction.guild.id)
         if not message_info:
             await safe_send_error(
@@ -287,12 +269,8 @@ class RoleReactionCog(commands.Cog):
             )
             return
 
-        # Проверяем, что эмодзи валидный
         try:
-            # Пытаемся преобразовать пользовательский эмодзи в формат,
-            # который Discord может использовать для реакций
             if len(emoji) > 2 and emoji.startswith("<") and emoji.endswith(">"):
-                # Это пользовательский эмодзи, извлекаем его ID
                 emoji_id = emoji.split(":")[-1][:-1]
                 emoji_name = emoji.split(":")[1]
 
@@ -301,7 +279,6 @@ class RoleReactionCog(commands.Cog):
                 emoji_format = emoji
 
             channel_id, message_id = message_info
-            # Обновляем кеш, если его нет
             if interaction.guild.id not in self.message_cache:
                 self.message_cache[interaction.guild.id] = (channel_id, message_id)
 
@@ -310,7 +287,6 @@ class RoleReactionCog(commands.Cog):
             )
 
             if success:
-                # Обновляем сообщение с реакциями
                 await self.update_reaction_message(interaction.guild.id)
 
                 await interaction.response.send_message(
@@ -325,13 +301,11 @@ class RoleReactionCog(commands.Cog):
                     interaction, "Не удалось добавить привязку роли. Проверьте журнал ошибок."
                 )
         except discord.NotFound as e:
-            # Если это ошибка "Unknown interaction", просто логируем
             error_str = str(e).lower()
             if "unknown interaction" in error_str:
                 logger.info(f"Взаимодействие не найдено при добавлении роли: {e}")
                 return
 
-            # Для других ошибок NotFound пытаемся отправить сообщение
             logger.error(f"Ошибка 'Not Found' при добавлении привязки роли: {e}", exc_info=True)
             await safe_send_error(interaction, str(e))
         except Exception as e:
@@ -351,7 +325,6 @@ class RoleReactionCog(commands.Cog):
         Параметры:
         emoji: Эмодзи, привязанный к роли, которую нужно удалить.
         """
-        # Проверяем, существует ли сообщение с реакциями для этого сервера
         message_info = await self.data_manager.get_message_info(interaction.guild.id)
         if not message_info:
             await safe_send_error(
@@ -361,10 +334,8 @@ class RoleReactionCog(commands.Cog):
             )
             return
 
-        # Преобразуем эмодзи в правильный формат
         try:
             if len(emoji) > 2 and emoji.startswith("<") and emoji.endswith(">"):
-                # Это пользовательский эмодзи, извлекаем его ID
                 emoji_id = emoji.split(":")[-1][:-1]
                 emoji_name = emoji.split(":")[1]
 
@@ -377,7 +348,6 @@ class RoleReactionCog(commands.Cog):
             )
 
             if success:
-                # Обновляем сообщение с реакциями
                 updated = await self.update_reaction_message(interaction.guild.id)
 
                 await interaction.response.send_message(
@@ -394,13 +364,11 @@ class RoleReactionCog(commands.Cog):
             else:
                 await safe_send_error(interaction, f"Не найдена привязка роли к эмодзи {emoji}.")
         except discord.NotFound as e:
-            # Если это ошибка "Unknown interaction", просто логируем
             error_str = str(e).lower()
             if "unknown interaction" in error_str:
                 logger.info(f"Взаимодействие не найдено при удалении роли: {e}")
                 return
 
-            # Для других ошибок NotFound пытаемся отправить сообщение
             logger.error(f"Ошибка 'Not Found' при удалении привязки роли: {e}", exc_info=True)
             await safe_send_error(interaction, str(e))
         except Exception as e:
@@ -409,8 +377,6 @@ class RoleReactionCog(commands.Cog):
 
     async def cog_unload(self) -> None:
         """Вызывается при выгрузке кога."""
-        # В данном коге нет активных задач, требующих остановки,
-        # но логируем для единообразия.
         logger.info(f"Ког {self.__class__.__name__} выгружен.")
 
 

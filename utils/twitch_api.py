@@ -1,4 +1,4 @@
-"""Модуль для взаимодействия с Twitch API для получения информации о стримах и пользователях."""
+"""Авторизация, поиск пользователей и проверка трансляций Twitch."""
 
 import logging
 import time
@@ -8,38 +8,15 @@ import aiohttp
 
 logger = logging.getLogger("bot.utils.twitch_api")
 
-# Таймауты на сетевые запросы к Twitch API.
-# Без них зависшее соединение блокирует фоновую задачу check_streams навсегда,
-# и уведомления о стримах перестают приходить до рестарта бота.
-# total — суммарное время на запрос, connect — время на установление TCP/TLS-соединения.
+# Зависший запрос не должен останавливать следующие проверки трансляций.
 _TWITCH_TIMEOUT = aiohttp.ClientTimeout(total=15, connect=5)
 
 
 class TwitchAPI:
-    """
-    Класс для взаимодействия с Twitch API.
-
-    Предоставляет методы для аутентификации и выполнения запросов к Twitch API.
-    Автоматически обновляет токен доступа при необходимости.
-
-    Attributes:
-        client_id: Client ID приложения Twitch
-        client_secret: Client Secret приложения Twitch
-        access_token: Токен доступа для API
-        token_expires_at: Время истечения токена в формате UNIX timestamp
-        base_url: Базовый URL для API запросов
-        auth_url: URL для получения токена доступа
-        session: Сессия aiohttp для выполнения запросов
-    """
+    """Клиент Twitch Helix с автоматическим обновлением токена приложения."""
 
     def __init__(self, client_id: str, client_secret: str):
-        """
-        Инициализирует клиент Twitch API.
-
-        Args:
-            client_id: Client ID приложения Twitch
-            client_secret: Client Secret приложения Twitch
-        """
+        """Настраивает клиент с учётными данными приложения Twitch."""
         self.client_id = client_id
         self.client_secret = client_secret
         self.access_token: str | None = None
@@ -55,34 +32,18 @@ class TwitchAPI:
         return self.session
 
     async def initialize(self) -> None:
-        """
-        Инициализирует сессию и получает токен доступа.
-
-        Создает новую сессию aiohttp и запрашивает токен доступа у Twitch API.
-        Этот метод должен быть вызван перед использованием других методов класса.
-        """
+        """Открывает сессию и запрашивает токен приложения."""
         self._ensure_session()
         await self.get_access_token()
 
     async def close(self) -> None:
-        """
-        Закрывает сессию.
-
-        Освобождает ресурсы, связанные с сессией aiohttp.
-        Этот метод должен быть вызван при завершении работы с API.
-        """
+        """Закрывает HTTP-сессию клиента."""
         if self.session and not self.session.closed:
             await self.session.close()
         self.session = None
 
     async def get_access_token(self) -> bool:
-        """
-        Получает токен доступа для Twitch API.
-
-        Returns:
-            bool: True если токен получен успешно, False в случае ошибки
-        """
-        # Если токен еще действителен, не запрашиваем новый
+        """Обновляет токен при необходимости и возвращает признак его доступности."""
         if self.access_token and time.time() < self.token_expires_at:
             return True
 
@@ -99,7 +60,7 @@ class TwitchAPI:
                 if response.status == 200:
                     data = await response.json()
                     self.access_token = data["access_token"]
-                    # Устанавливаем время истечения токена (с запасом в 10 минут)
+                    # Обновляем токен за 10 минут до истечения срока действия.
                     self.token_expires_at = time.time() + data["expires_in"] - 600
                     logger.info("Получен новый токен доступа Twitch API")
                     return True
@@ -119,16 +80,7 @@ class TwitchAPI:
     async def _make_request(
         self, endpoint: str, params: dict[str, Any] | None = None, *, _retry: bool = True
     ) -> dict[str, Any] | None:
-        """
-        Выполняет запрос к Twitch API с автоматическим обновлением токена.
-
-        Args:
-            endpoint: Конечная точка API (без базового URL)
-            params: Параметры запроса
-
-        Returns:
-            dict | None: Данные ответа или None в случае ошибки
-        """
+        """Запрашивает данные Helix с одной попыткой повторной авторизации при 401."""
         if not await self.get_access_token():
             return None
 
@@ -140,7 +92,6 @@ class TwitchAPI:
 
             async with self.session.get(url, headers=headers, params=params) as response:
                 if response.status == 200:
-                    # Предполагаем, что успешный JSON ответ от Twitch API будет словарем
                     json_response = await response.json()
                     if not isinstance(json_response, dict):
                         logger.error(
@@ -149,7 +100,6 @@ class TwitchAPI:
                         return None
                     return cast(dict[str, Any], json_response)
                 elif response.status == 401:
-                    # Токен истек, получаем новый и повторяем запрос (только одна попытка)
                     if _retry:
                         logger.warning("Токен доступа истек, получаем новый")
                         self.access_token = None
@@ -170,15 +120,7 @@ class TwitchAPI:
             return None
 
     async def get_users(self, usernames: list[str]) -> list[dict]:
-        """
-        Получает информацию о пользователях Twitch по их именам.
-
-        Args:
-            usernames: Список имен пользователей Twitch
-
-        Returns:
-            list[dict]: Список словарей с информацией о пользователях
-        """
+        """Возвращает найденные профили Twitch по логинам."""
         if not usernames:
             return []
 
@@ -197,15 +139,7 @@ class TwitchAPI:
         return all_users
 
     async def get_streams(self, user_ids: list[str]) -> list[dict]:
-        """
-        Получает информацию о текущих стримах пользователей.
-
-        Args:
-            user_ids: Список ID пользователей Twitch
-
-        Returns:
-            list[dict]: Список словарей с информацией о стримах
-        """
+        """Возвращает активные трансляции по ID пользователей Twitch."""
         if not user_ids:
             return []
 
@@ -224,29 +158,16 @@ class TwitchAPI:
         return all_streams
 
     async def get_user_by_username(self, username: str) -> dict | None:
-        """
-        Получает информацию о пользователе Twitch по его имени.
-
-        Args:
-            username: Имя пользователя Twitch
-
-        Returns:
-            dict | None: Словарь с информацией о пользователе или None
-        """
+        """Возвращает профиль Twitch по логину или None при отсутствии данных."""
         users = await self.get_users([username])
         return users[0] if users else None
 
     async def is_user_live(self, user_id: str) -> tuple[bool, dict | None]:
-        """
-        Проверяет, ведет ли пользователь стрим в данный момент.
-
-        Args:
-            user_id: ID пользователя Twitch
+        """Проверяет наличие активной трансляции пользователя.
 
         Returns:
-            tuple[bool, dict | None]:
-                (True, данные стрима) если пользователь онлайн,
-                (False, None) если оффлайн
+            Признак активности и данные трансляции либо ``(False, None)``,
+            если API не вернул трансляцию.
         """
         streams = await self.get_streams([user_id])
         if streams:

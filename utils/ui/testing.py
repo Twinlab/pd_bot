@@ -1,9 +1,4 @@
-"""Ассерт-хелперы для тестов Components V2.
-
-Единый способ заглянуть внутрь ``LayoutView`` (текст/картинки/ссылки/акцент),
-чтобы зеркальные тесты CV2-миграций писались одинаково, а не каждый по-своему
-ковырял ``walk_children()``.
-"""
+"""Чтение содержимого карточек Discord Components V2 в тестах."""
 
 from __future__ import annotations
 
@@ -16,7 +11,7 @@ def text_blocks(view: discord.ui.LayoutView) -> list[str]:
 
 
 def joined_text(view: discord.ui.LayoutView) -> str:
-    """Весь текст карточки одной строкой — удобно для проверок через ``in``."""
+    """Объединяет текстовые блоки карточки через перевод строки."""
     return "\n".join(text_blocks(view))
 
 
@@ -39,7 +34,7 @@ def link_buttons(view: discord.ui.LayoutView) -> list[tuple[str | None, str | No
 
 
 def accent_colours(view: discord.ui.LayoutView) -> list[discord.Colour | int | None]:
-    """Акцент-цвета всех контейнеров (для проверки победа/поражение и т.п.)."""
+    """Возвращает цвета всех контейнеров в порядке обхода."""
     return [
         child.accent_colour
         for child in view.walk_children()

@@ -1,9 +1,4 @@
-"""Утилиты для функционала "Смертельной битвы" между пользователями Discord.
-
-Этот модуль предоставляет функции для симуляции пошаговой битвы между двумя участниками,
-включая генерацию случайных событий, создание изображений с аватарами участников
-и обновление сообщений с ходом битвы.
-"""
+"""Пошаговая дуэль двух участников Discord с обновлением общего сообщения."""
 
 import asyncio
 import logging
@@ -19,8 +14,7 @@ from PIL import Image
 
 logger = logging.getLogger("bot.utils.deathbattle_utils")
 
-# Шарим одну aiohttp-сессию между вызовами — каждый раз создавать новую дорого
-# (новый TCP-handshake и FD на каждую битву).
+# Переиспользуем соединения при загрузке аватаров для следующих дуэлей.
 _session: aiohttp.ClientSession | None = None
 _session_lock: asyncio.Lock | None = None
 
@@ -43,7 +37,7 @@ async def _get_session() -> aiohttp.ClientSession:
 
 
 async def close_session() -> None:
-    """Закрывает шаренную aiohttp-сессию (при выгрузке кога)."""
+    """Закрывает общую сессию загрузки аватаров."""
     global _session
     if _session and not _session.closed:
         await _session.close()
@@ -51,7 +45,7 @@ async def close_session() -> None:
 
 
 def _compose_image(background_bytes: bytes, avatar1: bytes, avatar2: bytes) -> bytes:
-    """Синхронная PIL-сборка. Вызывается через asyncio.to_thread."""
+    """Накладывает аватары на фон и кодирует результат в PNG."""
     background = Image.open(BytesIO(background_bytes))
     m1 = Image.open(BytesIO(avatar1))
     m2 = Image.open(BytesIO(avatar2))
@@ -62,7 +56,6 @@ def _compose_image(background_bytes: bytes, avatar1: bytes, avatar2: bytes) -> b
     return buf.getvalue()
 
 
-# Списки возможных событий для разных уровней урона в deathbattle
 event_group_1 = [  # Низкий урон
     "**{attacker}** бьёт кулаком **{defender}** и наносит **{damage}** урона!",
     "**{attacker}** царапает **{defender}** и наносит **{damage}** урона!",
@@ -87,33 +80,25 @@ event_group_4 = [  # Летальный урон (ваншот)
 
 
 def get_event_and_damage() -> tuple[str, int]:
-    """Случайным образом выбирает текстовое событие и соответствующий ему урон для одного хода.
-
-    Основывается на вероятностях из конфигурации.
-
-    Returns:
-        Кортеж (текст_события, урон).
-    """
-    # Получаем настройки
+    """Выбирает шаблон события и урон для одного хода."""
     from config.settings import get_settings
 
     settings = get_settings()
     damage_config = settings.fun.deathbattle.damage
 
-    # Определяем вероятность для выбора группы событий
     event_group_chance = random.random()
 
-    # Выбираем группу событий и урон в зависимости от вероятности
-    if event_group_chance <= damage_config.oneshot_chance:  # Шанс на ваншот
+    # Пороги урона накопительные, поэтому для всех групп нужен один бросок.
+    if event_group_chance <= damage_config.oneshot_chance:
         event = random.choice(event_group_4)
         damage = damage_config.oneshot_damage
-    elif event_group_chance <= damage_config.high_damage_chance:  # Шанс на высокий урон
+    elif event_group_chance <= damage_config.high_damage_chance:
         event = random.choice(event_group_3)
         damage = random.randint(damage_config.high_damage_min, damage_config.high_damage_max)
-    elif event_group_chance <= damage_config.medium_damage_chance:  # Шанс на средний урон
+    elif event_group_chance <= damage_config.medium_damage_chance:
         event = random.choice(event_group_2)
         damage = random.randint(damage_config.medium_damage_min, damage_config.medium_damage_max)
-    else:  # Оставшийся шанс на низкий урон
+    else:
         event = random.choice(event_group_1)
         damage = random.randint(damage_config.low_damage_min, damage_config.low_damage_max)
 
@@ -123,21 +108,9 @@ def get_event_and_damage() -> tuple[str, int]:
 async def create_deathbattle_image(
     member1: discord.Member, member2: discord.Member
 ) -> BytesIO | None:
-    """Создает изображение для deathbattle, накладывая аватары участников на фон.
-
-    Фоновое изображение 'assets/deathbattle.jpg'.
-
-    Args:
-        member1: Первый участник.
-        member2: Второй участник.
-
-    Returns:
-        BytesIO | None: BytesIO буфер с PNG-изображением или None в случае ошибки.
-    """
-    # Путь к фоновому изображению (относительно корня проекта)
+    """Собирает PNG с аватарами участников или возвращает None при ошибке."""
     image_path = "assets/deathbattle.jpg"
 
-    # Проверяем наличие фонового файла
     if not os.path.exists(image_path):
         logger.error(f"Файл фона для deathbattle не найден: {image_path}")
         return None
@@ -147,7 +120,6 @@ async def create_deathbattle_image(
 
         avatar_size = get_settings().fun.deathbattle.avatar_size
 
-        # Фон читаем с диска в потоке — PIL не любит async.
         background_bytes = await asyncio.to_thread(_read_file_bytes, image_path)
 
         member1_url = str(member1.display_avatar.replace(size=avatar_size, format="png").url)
@@ -159,7 +131,7 @@ async def create_deathbattle_image(
             _fetch_bytes(session, member2_url),
         )
 
-        # Сборка изображения в отдельном потоке — PIL блокирует event loop.
+        # Обработка изображения в Pillow блокирует цикл событий.
         png_bytes = await asyncio.to_thread(
             _compose_image, background_bytes, avatar1_data, avatar2_data
         )
@@ -190,69 +162,52 @@ async def run_battle(
     member1: discord.Member | None = None,
     member2: discord.Member | None = None,
 ) -> None:
-    """Основная функция для команды /deathbattle.
+    """Проводит дуэль, обновляя одно сообщение после каждого хода.
 
-    Симулирует пошаговую битву между двумя участниками, обновляя сообщение
-    с ходом битвы и изображением.
-
-    Args:
-        ctx: Контекст команды.
-        member1: Первый участник (если None, используется автор команды).
-        member2: Второй участник (если None, выбирается случайно).
+    Без аргументов автор сражается со случайным участником сервера.
+    Если указан один участник, он становится соперником автора.
     """
-    # Определение участников битвы
     if member1 is None and member2 is None:
-        # Если не указан ни один участник, бьется автор и случайный участник сервера
-        member1 = cast(discord.Member, ctx.author)  # Приводим тип к Member
-        # Проверяем, что guild не None
+        member1 = cast(discord.Member, ctx.author)
         if ctx.guild is None:
             await ctx.send("Эта команда работает только на серверах!")
             return
-        # Собираем список возможных оппонентов (все, кроме автора и ботов)
         members = [m for m in ctx.guild.members if m != ctx.author and not m.bot]
         if not members:
             await ctx.send("На сервере больше никого нет для битвы!")
             return
         member2 = random.choice(members)
     elif member2 is None:
-        # Если указан только member1, он бьется с автором команды
         if member1 is not None:
             member2 = member1
-            member1 = cast(discord.Member, ctx.author)  # Приводим тип к Member
+            member1 = cast(discord.Member, ctx.author)
         else:
             await ctx.send("Не удалось определить участников битвы!")
             return
 
-    # Проверяем, что оба участника не None
     if member1 is None or member2 is None:
         await ctx.send("Не удалось определить участников битвы!")
         return
 
-    # Генерируем изображение для битвы
     deathbattle_image = await create_deathbattle_image(member1, member2)
     if not deathbattle_image:
         await ctx.send("Не удалось создать изображение для битвы (ошибка загрузки аватара?).")
         return
 
-    # Создаем начальный эмбед битвы
     battle_embed = discord.Embed(
         title=":crossed_swords: Смертельная битва!", color=discord.Color.red()
     )
 
-    # Получаем настройки
     from config.settings import get_settings
 
     settings = get_settings()
     battle_config = settings.fun.deathbattle
 
-    # Начальное здоровье участников
     hp1 = battle_config.initial_hp
     hp2 = battle_config.initial_hp
 
-    # Случайно определяем, кто атакует первым
     first_attacker = random.choice([True, False])
 
-    # Добавляем поля со здоровьем в начальный эмбед
     battle_embed.add_field(
         name=f"**{member1.name}**", value=f"{hp1}/{battle_config.initial_hp} HP", inline=True
     )
@@ -260,44 +215,36 @@ async def run_battle(
         name=f"**{member2.name}**", value=f"{hp2}/{battle_config.initial_hp} HP", inline=True
     )
 
-    # Подготавливаем файл изображения для отправки
     file = discord.File(deathbattle_image, filename="deathbattle.png")
-    battle_embed.set_image(url="attachment://deathbattle.png")  # Устанавливаем изображение в эмбед
-    # Отправляем начальное сообщение с изображением и эмбедом
+    battle_embed.set_image(url="attachment://deathbattle.png")
     battle_message = await ctx.send(file=file, embed=battle_embed)
 
-    event_log: list[str] = []  # Лог последних событий битвы
+    event_log: list[str] = []
 
-    # Основной цикл битвы (пока оба участника живы)
     while hp1 > 0 and hp2 > 0:
-        await asyncio.sleep(battle_config.turn_delay)  # Пауза между ходами
-        # Получаем случайное событие и урон для этого хода
+        await asyncio.sleep(battle_config.turn_delay)
         event, damage = get_event_and_damage()
 
-        # Ограничиваем лог событий последними записями согласно настройкам
         if len(event_log) >= battle_config.max_event_log:
-            event_log.pop(0)  # Удаляем самое старое событие
+            event_log.pop(0)
 
-        # Определяем атакующего и защищающегося, обновляем здоровье
         if first_attacker:
             hp2 -= damage
             event_text = event.format(attacker=member1.name, defender=member2.name, damage=damage)
             event_log.append(event_text)
-            first_attacker = False  # Передаем ход другому участнику
+            first_attacker = False
         else:
             hp1 -= damage
             event_text = event.format(attacker=member2.name, defender=member1.name, damage=damage)
             event_log.append(event_text)
-            first_attacker = True  # Передаем ход другому участнику
+            first_attacker = True
 
-        # Создаем обновленный эмбед с логом событий
         battle_embed = discord.Embed(
             title=":crossed_swords: Смертельная битва!",
             description="\n".join(event_log),
             color=discord.Color.red(),
         )
 
-        # Добавляем актуальное здоровье участников (не позволяем уйти в минус)
         hp1_display = max(0, hp1)
         hp2_display = max(0, hp2)
 
@@ -313,46 +260,40 @@ async def run_battle(
             inline=True,
         )
 
-        # Редактируем сообщение, обновляя эмбед
         try:
             await battle_message.edit(embed=battle_embed)
         except discord.NotFound:
             logger.warning(
                 "Сообщение deathbattle не найдено для редактирования (возможно, удалено)."
             )
-            break  # Прерываем битву, если сообщение удалено
+            break
         except Exception as edit_err:
             logger.error(f"Ошибка при редактировании сообщения deathbattle: {edit_err}")
-            break  # Прерываем битву при ошибке редактирования
+            break
 
-    # Определяем победителя после завершения цикла
-    # Проверяем, не закончилась ли битва из-за ошибки редактирования
+    # При обрыве обновлений оба участника могут остаться в живых.
     if hp1 <= 0 or hp2 <= 0:
-        winner = member1.name if hp1 > 0 else member2.name  # Тот, у кого осталось здоровье
-        event_log.append(
-            f"\n:trophy: **{winner}** победил(а)!"
-        )  # Добавляем финальное сообщение в лог
+        winner = member1.name if hp1 > 0 else member2.name
+        event_log.append(f"\n:trophy: **{winner}** победил(а)!")
 
-        # Создаем финальный эмбед с результатами
         final_embed = discord.Embed(
             title=":crossed_swords: Битва завершена!",
             description="\n".join(event_log),
-            color=discord.Color.gold(),  # Меняем цвет для финального сообщения
+            color=discord.Color.gold(),
         )
 
         final_embed.add_field(
             name=f"**{member1.name}**",
-            value=f"{max(0, hp1)}/{battle_config.initial_hp} HP",  # Отображаем здоровье не ниже 0
+            value=f"{max(0, hp1)}/{battle_config.initial_hp} HP",
             inline=True,
         )
 
         final_embed.add_field(
             name=f"**{member2.name}**",
-            value=f"{max(0, hp2)}/{battle_config.initial_hp} HP",  # Отображаем здоровье не ниже 0
+            value=f"{max(0, hp2)}/{battle_config.initial_hp} HP",
             inline=True,
         )
 
-        # Редактируем сообщение последний раз, показывая финальный результат
         try:
             await battle_message.edit(embed=final_embed)
         except discord.NotFound:

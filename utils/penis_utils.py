@@ -1,12 +1,4 @@
-"""
-Утилиты для команды измерения пениса.
-
-Этот модуль предоставляет функциональность для генерации случайного размера пениса
-и отображения результата в виде CV2-карточки Discord с соответствующим форматированием
-и цветовой индикацией (акцент-полоса) в зависимости от размера. Поддерживает шуточный
-режим: случайный «нюанс» с настраиваемым шансом и список user_id, для которых пенис
-«не найден».
-"""
+"""Случайный результат и карточка команды /penis."""
 
 import logging
 import random
@@ -52,18 +44,7 @@ def _build_description(
 
 
 def build_penis_card(*, description: str, length: int) -> discord.ui.LayoutView:
-    """Собирает CV2-карточку измерителя: заголовок, описание, длина.
-
-    Акцент-полоса окрашивается по длине (зелёный/золотой/красный) через
-    :func:`_color_for_length`.
-
-    Args:
-        description: Готовый текст с упоминанием и ASCII-представлением.
-        length: Длина в сантиметрах (для акцента и подписи).
-
-    Returns:
-        Неинтерактивный ``LayoutView`` с единственным контейнером.
-    """
+    """Собирает карточку с описанием и длиной в сантиметрах."""
     container: discord.ui.Container = discord.ui.Container(accent_colour=_color_for_length(length))
     container.add_item(discord.ui.TextDisplay("## Измеритель пениса"))
     container.add_item(discord.ui.TextDisplay(description))
@@ -74,19 +55,7 @@ def build_penis_card(*, description: str, length: int) -> discord.ui.LayoutView:
 
 
 async def measure_penis(ctx: commands.Context, target_user: discord.Member | None = None) -> None:
-    """
-    Генерирует случайный размер пениса и отправляет его в виде CV2-карточки.
-
-    Поведение:
-        - Если ``user.id`` есть в ``settings.fun.penis.not_found_user_ids`` — вместо
-          обычной выдачи отправляется шуточное сообщение «ошибка, пенис не найден».
-        - С шансом ``settings.fun.penis.nuance_chance`` к обычной выдаче добавляется
-          строка-нюанс из ``settings.fun.penis.nuance_text`` (на следующей строке).
-
-    Args:
-        ctx: Контекст команды.
-        target_user: Пользователь, для которого генерируется размер (опционально).
-    """
+    """Отправляет шуточный результат для выбранного участника или автора команды."""
     from config.settings import get_settings
 
     settings = get_settings()

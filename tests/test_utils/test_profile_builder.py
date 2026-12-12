@@ -7,12 +7,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from utils.activity_data_manager import ActivityDataManager
-from utils.cs_links_data_manager import CsLinksDataManager
-from utils.links_data_manager import LinksDataManager
 from utils.profile.builder import (
     ProfilePeriod,
     ProfileStatsBuilder,
 )
+from utils.profile_accounts_data_manager import ProfileAccountsDataManager
 from utils.time_utils import MOSCOW_TZ
 from utils.top_reactions_data_manager import (
     AuthorLeaderboardEntry,
@@ -38,21 +37,18 @@ def _builder() -> tuple[
     MagicMock,
     MagicMock,
     MagicMock,
-    MagicMock,
 ]:
     activity = MagicMock(spec=ActivityDataManager)
     user_stats = MagicMock(spec=UserStatsDataManager)
     reactions = MagicMock(spec=TopReactionsDataManager)
-    links = MagicMock(spec=LinksDataManager)
-    cs_links = MagicMock(spec=CsLinksDataManager)
+    links = MagicMock(spec=ProfileAccountsDataManager)
     builder = ProfileStatsBuilder(
         activity_manager=activity,
         user_stats_manager=user_stats,
         reactions_manager=reactions,
         links_manager=links,
-        cs_links_manager=cs_links,
     )
-    return builder, activity, user_stats, reactions, links, cs_links
+    return builder, activity, user_stats, reactions, links
 
 
 class TestProfilePeriod:
@@ -88,7 +84,7 @@ class TestProfileStatsBuilder:
 
     @pytest.mark.asyncio
     async def test_build_stats_merges_daily_data_and_calculates_ranks(self) -> None:
-        builder, activity, user_stats, reactions, _, _ = _builder()
+        builder, activity, user_stats, reactions, _ = _builder()
         activity.get_monthly_stats = AsyncMock(return_value={"Dota 2": 3600})
         activity.get_daily_stats_by_prefix = AsyncMock(
             return_value={"Dota 2": 600, "Counter-Strike 2": 1200}
@@ -145,7 +141,7 @@ class TestProfileStatsBuilder:
 
     @pytest.mark.asyncio
     async def test_build_moments_filters_by_profile_owner(self) -> None:
-        builder, _, _, reactions, _, _ = _builder()
+        builder, _, _, reactions, _ = _builder()
         reactions.get_leaderboard = AsyncMock(
             return_value=[
                 LeaderboardEntry(
@@ -182,14 +178,16 @@ class TestProfileStatsBuilder:
 
     @pytest.mark.asyncio
     async def test_build_accounts_does_not_call_external_apis(self) -> None:
-        builder, _, _, _, links, cs_links = _builder()
-        links.get_links = AsyncMock(return_value=[12345])
-        cs_links.get_links = AsyncMock(
-            return_value=[SimpleNamespace(faceit_player_id="faceit-id", nickname="Player One")]
-        )
+        builder, _, _, _, links = _builder()
+        links.get_dota_ids.return_value = [12345]
+        links.get_faceit_links.return_value = [
+            SimpleNamespace(faceit_player_id="faceit-id", nickname="Player One")
+        ]
 
         accounts = await builder.build_accounts(1)
 
+        links.get_dota_ids.assert_awaited_once_with(1)
+        links.get_faceit_links.assert_awaited_once_with(1)
         assert accounts.dota_ids == (12345,)
         assert accounts.faceit[0].player_id == "faceit-id"
         assert accounts.faceit[0].nickname == "Player One"

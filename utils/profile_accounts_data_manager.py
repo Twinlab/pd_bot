@@ -1,8 +1,8 @@
-"""Изменение игровых привязок из профиля с проверкой лимитов."""
+"""Игровые привязки профиля и команд последних матчей."""
 
 import asyncio
 import logging
-from typing import Literal
+from typing import Literal, cast
 from weakref import WeakValueDictionary
 
 from tortoise.transactions import in_transaction
@@ -19,7 +19,28 @@ class AccountLinkError(ValueError):
 
 
 class ProfileAccountsDataManager:
-    """Сохраняет привязки в существующих таблицах Dota и FACEIT."""
+    """Читает и изменяет привязки Dota 2 и FACEIT."""
+
+    async def get_dota_ids(self, user_id: int) -> list[int]:
+        """Возвращает привязанные ID Dota 2 или пустой список при ошибке чтения."""
+        try:
+            # При flat=True Tortoise возвращает список значений, хотя аннотация обещает кортежи.
+            links = await Link.filter(discord_user_id=user_id).values_list("steam_id", flat=True)
+            logger.debug("Загружено %s привязок для %s", len(links), user_id)
+            return cast(list[int], links)
+        except Exception as error:
+            logger.exception("Ошибка при получении привязок для %s: %s", user_id, error)
+            return []
+
+    async def get_faceit_links(self, user_id: int) -> list[CsLink]:
+        """Возвращает привязки FACEIT с сохранёнными никами или пустой список при ошибке."""
+        try:
+            links = await CsLink.filter(discord_user_id=user_id)
+            logger.debug("Загружено %s CS-привязок для %s", len(links), user_id)
+            return links
+        except Exception as error:
+            logger.exception("Ошибка при получении CS-привязок для %s: %s", user_id, error)
+            return []
 
     async def add_link(
         self, user_id: int, game: AccountGame, identifier: str, nickname: str, *, limit: int

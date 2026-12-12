@@ -54,17 +54,13 @@ class TestCommandErrorHandler:
         # Применяем декоратор
         decorated = command_error_handler(mock_command)
 
-        # Создаем моки для self и ctx
         self_mock = MagicMock()
         self_mock.bot = MagicMock()
         ctx_mock = MagicMock()
 
-        # Вызываем декорированную функцию
         result = await decorated(self_mock, ctx_mock)
 
-        # Проверяем результат
         assert result == "success"
-        # Проверяем, что логирование не вызывалось
         assert not ctx_mock.send.called
 
     @pytest.mark.asyncio
@@ -80,7 +76,6 @@ class TestCommandErrorHandler:
         # Применяем декоратор
         decorated = command_error_handler(mock_command)
 
-        # Создаем моки для self и ctx
         self_mock = MagicMock()
         self_mock.bot = MagicMock()
         ctx_mock = MagicMock()
@@ -91,15 +86,12 @@ class TestCommandErrorHandler:
         ctx_mock.channel = MagicMock()
         ctx_mock.message = MagicMock()
 
-        # Патчим функцию safe_send_error
         with (
             patch("utils.error_handler.safe_send_error") as mock_safe_send_error,
             patch("utils.error_handler.logger"),
         ):
-            # Вызываем декорированную функцию
             await decorated(self_mock, ctx_mock)
 
-            # Проверяем, что safe_send_error вызвана с правильными аргументами
             mock_safe_send_error.assert_called_once()
             assert "test_param" in mock_safe_send_error.call_args[0][1]
 
@@ -114,7 +106,6 @@ class TestCommandErrorHandler:
         # Применяем декоратор
         decorated = command_error_handler(mock_command)
 
-        # Создаем моки для self и ctx
         self_mock = MagicMock()
         self_mock.bot = MagicMock()
         ctx_mock = MagicMock()
@@ -125,15 +116,12 @@ class TestCommandErrorHandler:
         ctx_mock.channel = MagicMock()
         ctx_mock.message = MagicMock()
 
-        # Патчим функцию safe_send_error
         with (
             patch("utils.error_handler.safe_send_error") as mock_safe_send_error,
             patch("utils.error_handler.logger"),
         ):
-            # Вызываем декорированную функцию
             await decorated(self_mock, ctx_mock)
 
-            # Проверяем, что safe_send_error вызвана с правильными аргументами
             mock_safe_send_error.assert_called_once()
             assert "Неверный аргумент" in mock_safe_send_error.call_args[0][1]
 
@@ -148,7 +136,6 @@ class TestCommandErrorHandler:
         # Применяем декоратор
         decorated = command_error_handler(mock_command)
 
-        # Создаем моки для self и ctx
         self_mock = MagicMock()
         self_mock.bot = MagicMock()
         ctx_mock = MagicMock()
@@ -159,15 +146,12 @@ class TestCommandErrorHandler:
         ctx_mock.channel = MagicMock()
         ctx_mock.message = MagicMock()
 
-        # Патчим функцию safe_send_error
         with (
             patch("utils.error_handler.safe_send_error") as mock_safe_send_error,
             patch("utils.error_handler.logger"),
         ):
-            # Вызываем декорированную функцию
             await decorated(self_mock, ctx_mock)
 
-            # Проверяем, что safe_send_error вызвана с правильными аргументами
             mock_safe_send_error.assert_called_once()
             assert "недостаточно прав" in mock_safe_send_error.call_args[0][1]
 
@@ -183,7 +167,6 @@ class TestCommandErrorHandler:
         # Применяем декоратор
         decorated = command_error_handler(mock_command)
 
-        # Создаем моки для self и ctx
         self_mock = MagicMock()
         self_mock.bot = MagicMock()
         ctx_mock = MagicMock()
@@ -194,16 +177,13 @@ class TestCommandErrorHandler:
         ctx_mock.channel = MagicMock()
         ctx_mock.message = MagicMock()
 
-        # Патчим функцию safe_send_error
         with (
             patch("utils.error_handler.safe_send_error") as mock_safe_send_error,
             patch("utils.error_handler.logger"),
             patch("utils.error_handler.new_incident_id", return_value="ABC123"),
         ):
-            # Вызываем декорированную функцию
             await decorated(self_mock, ctx_mock)
 
-            # Проверяем, что safe_send_error вызвана с правильными аргументами
             mock_safe_send_error.assert_called_once()
             message = mock_safe_send_error.call_args.args[1]
             assert "Original Error" not in message
@@ -400,10 +380,8 @@ class TestSafeSend:
     @pytest.mark.asyncio
     async def test_safe_send_context(self, mock_context):
         """Тест отправки сообщения в Context."""
-        # Вызываем функцию
         result = await safe_send(mock_context, "Test message", embed=None)
 
-        # Проверяем результат
         mock_context.send.assert_called_once_with(
             content="Test message", embed=None, delete_after=None, ephemeral=False
         )
@@ -412,13 +390,10 @@ class TestSafeSend:
     @pytest.mark.asyncio
     async def test_safe_send_interaction_not_done(self, mock_interaction):
         """Тест отправки сообщения в Interaction (response не выполнен)."""
-        # Настраиваем мок
         mock_interaction.response.is_done.return_value = False
 
-        # Вызываем функцию
         result = await safe_send(mock_interaction, "Test message", embed=None, ephemeral=True)
 
-        # Проверяем результат
         mock_interaction.response.send_message.assert_called_once_with(
             content="Test message", embed=None, ephemeral=True
         )
@@ -427,13 +402,10 @@ class TestSafeSend:
     @pytest.mark.asyncio
     async def test_safe_send_interaction_done(self, mock_interaction):
         """Тест отправки сообщения в Interaction (response выполнен)."""
-        # Настраиваем мок
         mock_interaction.response.is_done.return_value = True
 
-        # Вызываем функцию
         result = await safe_send(mock_interaction, "Test message", embed=None, ephemeral=True)
 
-        # Проверяем результат
         mock_interaction.followup.send.assert_called_once_with(
             content="Test message", embed=None, ephemeral=True
         )
@@ -445,12 +417,9 @@ class TestSafeSend:
         # Настраиваем мок, чтобы он вызывал исключение
         mock_context.send.side_effect = Exception("Test exception")
 
-        # Патчим логгер
         with patch("utils.error_handler.logger") as mock_logger:
-            # Вызываем функцию
             result = await safe_send(mock_context, "Test message")
 
-            # Проверяем результат
             assert result is None
             mock_logger.error.assert_called_once()
             assert "Test exception" in mock_logger.error.call_args[0][0]
@@ -462,12 +431,9 @@ class TestSafeSendError:
     @pytest.mark.asyncio
     async def test_safe_send_error(self, mock_context):
         """Тест отправки сообщения об ошибке."""
-        # Патчим функцию safe_send
         with patch("utils.error_handler.safe_send") as mock_safe_send:
-            # Вызываем функцию
             await safe_send_error(mock_context, "Test error")
 
-            # Проверяем результат
             mock_safe_send.assert_called_once()
             assert mock_safe_send.call_args[1]["embed"] is not None
             assert mock_safe_send.call_args[1]["embed"].title == "❌ Ошибка"

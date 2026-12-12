@@ -1,14 +1,6 @@
-"""Ког лидерборда сообщений с наибольшим числом уникальных реакций.
+"""Рейтинги сообщений и авторов по реакциям, ежемесячный отчёт сервера.
 
-Слушает события Discord (`on_raw_reaction_add/remove/clear/clear_emoji/message_delete`)
-и поддерживает в БД таблицы ReactedMessage / MessageReactor. При первой реакции на
-ранее неизвестное боту сообщение выполняет ленивую подгрузку: фетчит сообщение и все
-существующие реакции на нём, чтобы счётчик был корректным.
-
-Команда `/topreactions` показывает топ сообщений (или авторов) с пагинацией.
-Также раз в месяц публикует автоматический отчёт за прошлый месяц в канал
-``channels.activity_reports`` (1-го числа в 12:00 МСК — то же время, что и
-ежемесячный отчёт ActivityTracker).
+На каждом сообщении учитываются уникальные участники независимо от числа их реакций.
 """
 
 import logging
@@ -45,11 +37,7 @@ RU_MONTHS: dict[int, str] = {
     12: "декабрь",
 }
 
-# Превью теперь выводится обычным текстом (не внутри masked-link), поэтому
-# кастомные эмодзи и упоминания рендерятся нормально. Эскейпим только то, что
-# может сломать вёрстку или подсунуть свою ссылку: квадратные скобки (masked
-# link), бэктики (code-span) и сам бэкслеш. `<>@&:#` НЕ трогаем — иначе
-# поломаются `<:emoji:id>` и `<@&role>`.
+# Экранируем разметку ссылок и кода, сохраняя эмодзи и упоминания Discord.
 _PREVIEW_TRANSLATE = str.maketrans(
     {
         "\\": r"\\",
@@ -425,7 +413,6 @@ class TopReactionsCog(commands.Cog):
                     f"на сообщении {message.id}: {e}"
                 )
 
-        # Один bulk-insert вместо одной INSERT-транзакции на каждого реактора.
         if reactors:
             await self.manager.add_reactors_bulk(message_id=message.id, reactors=reactors)
 
@@ -469,12 +456,11 @@ class TopReactionsCog(commands.Cog):
 
         emoji_str = str(payload.emoji)
 
-        # Если сообщение незнакомое — fetch + backfill (внутри уже добавит и эту реакцию)
+        # При первой загрузке сообщения учитываются и уже поставленные реакции.
         fetched = await self._ensure_message_known(payload.channel_id, payload.message_id)
         if fetched is not None:
             return
 
-        # Сообщение уже в БД — просто добавляем реактора
         await self.manager.add_reactor(
             message_id=payload.message_id, user_id=payload.user_id, emoji=emoji_str
         )
@@ -522,8 +508,7 @@ class TopReactionsCog(commands.Cog):
         settings = get_settings()
         if all_time:
             return "all", None, None, settings.top_reactions.all_time_top
-        # period="month" — placeholder; resolve_period_range сам учтёт явные
-        # year/month, а если их нет — возьмёт текущий месяц.
+        # Явно заданные год и месяц имеют приоритет при вычислении границ периода.
         return "month", year, month, settings.top_reactions.all_time_top
 
     async def _validate_period_args(
@@ -740,7 +725,6 @@ class TopReactionsCog(commands.Cog):
             logger.error(f"monthly_report: канал {channel_id} не TextChannel, отчёт не отправлен.")
             return False
 
-        # Гилд берём из канала — без обхода bot.guilds (single-guild design).
         guild = channel.guild
         excluded = await self._build_excluded_message_ids(guild)
 
@@ -773,8 +757,7 @@ class TopReactionsCog(commands.Cog):
             year=year,
             month=month,
         )
-        # CV2-сообщение не может нести content — шапку отчёта кладём отдельным
-        # верхним TextDisplay над контейнером лидерборда.
+        # В Components V2 заголовок передаётся через TextDisplay, поскольку content недоступен.
         report_view: ui.LayoutView = ui.LayoutView(timeout=None)
         report_view.add_item(
             ui.TextDisplay(
@@ -807,7 +790,6 @@ class TopReactionsCog(commands.Cog):
                 "Команда сейчас в тест-режиме и доступна только администраторам сервера.",
             )
             return
-        # Пробрасываем дальше — поднимется в Bot.on_command_error → handlers/events.py.
         raise error
 
 

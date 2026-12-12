@@ -1,16 +1,4 @@
-"""Ког для отслеживания игровой активности пользователей.
-
-Генерирует отчеты и предоставляет статистику активности.
-Этот модуль отвечает за:
-- Отслеживание игровой активности пользователей в реальном времени
-- Сохранение статистики активности в базу данных
-- Генерацию ежедневных и ежемесячных отчетов
-- Предоставление команд для просмотра статистики активности
-- Автоматическое выполнение периодических задач по сохранению и отчетности
-
-Модуль использует систему фоновых задач discord.ext.tasks для периодического
-сохранения данных и генерации отчетов в заданное время.
-"""
+"""Учёт игрового времени, статистика участников и отчёты за день и месяц."""
 
 import asyncio
 import logging
@@ -75,8 +63,7 @@ class ActivityTracker(commands.Cog):
         self.scan_scheduled = False
 
         try:
-            # Интервал берём из настроек тут, а не в декораторе — иначе он замораживается
-            # на момент импорта модуля и правки YAML/env не подхватываются.
+            # Настройки могут измениться между импортом модуля и загрузкой кога.
             periodic_save_seconds = get_settings().timeouts.activity_periodic_save
             self.periodic_save.change_interval(seconds=periodic_save_seconds)
             self.periodic_save.start()
@@ -147,7 +134,6 @@ class ActivityTracker(commands.Cog):
         self.monthly_report.cancel()
         self.periodic_save.cancel()
         logger.info("Фоновые задачи ActivityTracker остановлены.")
-        # Попытка сохранить последние данные об активности перед выгрузкой
         try:
             logger.info("Попытка финального сохранения активности перед выгрузкой...")
             await self.update_current_activities(final_save=True)
@@ -180,7 +166,6 @@ class ActivityTracker(commands.Cog):
         """Закрывает игровую сессию вышедшего участника под общим lock."""
         user_id = member.id
 
-        # Проверяем, есть ли у пользователя активная сессия
         if user_id not in self.current_activities:
             return
 
@@ -188,7 +173,6 @@ class ActivityTracker(commands.Cog):
         now_utc = datetime.now(UTC)
         elapsed_seconds = int((now_utc - start_time).total_seconds())
 
-        # Записываем валидную часть в БД
         settings = get_settings()
         min_threshold = settings.timeouts.activity_min_record
         max_threshold = settings.timeouts.activity_max_record
@@ -316,8 +300,7 @@ class ActivityTracker(commands.Cog):
 
         Записывает завершенные сессии и начало новых.
         """
-        # Игнорируем ботов и приложения
-        if after.bot or is_application(after):  # Используем хелпер
+        if after.bot or is_application(after):
             return
 
         async with self._activity_lock:
@@ -329,7 +312,6 @@ class ActivityTracker(commands.Cog):
             now_utc = datetime.now(UTC)
             user_id = after.id
 
-            # Определяем, в какие игры играл пользователь до и после обновления
             before_game = None
             for act in before.activities:
                 if act.type == discord.ActivityType.playing:
@@ -342,7 +324,6 @@ class ActivityTracker(commands.Cog):
                     after_game = act.name
                     break
 
-            # Если игра не изменилась (или ее не было и нет), ничего не делаем
             if before_game == after_game:
                 return
 
@@ -350,9 +331,7 @@ class ActivityTracker(commands.Cog):
                 f"Изменение активности {after.name} ({user_id}): '{before_game}' -> '{after_game}'"
             )
 
-            # --- Обработка завершения игры ---
             if before_game is not None:
-                # Проверяем, отслеживали ли мы эту сессию
                 if (
                     user_id in self.current_activities
                     and self.current_activities[user_id][0] == before_game
@@ -360,7 +339,6 @@ class ActivityTracker(commands.Cog):
                     _, start_time = self.current_activities.pop(user_id)
                     elapsed_seconds = int((now_utc - start_time).total_seconds())
 
-                    # Записываем в БД, если время сессии достаточное
                     settings = get_settings()
                     min_record_threshold = settings.timeouts.activity_min_record
                     if elapsed_seconds >= min_record_threshold:
@@ -382,11 +360,8 @@ class ActivityTracker(commands.Cog):
 
                     logger.debug(f"Сессия {user_id} - {before_game} удалена из памяти.")
 
-            # --- Обработка начала новой игры ---
             if after_game is not None:
-                # Если пользователь уже играет во что-то другое (маловероятно, но возможно),
-                # или если сессия уже есть (например, после перезапуска бота),
-                # обновляем время начала.
+                # Повторное событие после начального сканирования не должно обнулять сессию.
                 if (
                     user_id not in self.current_activities
                     or self.current_activities[user_id][0] != after_game
@@ -402,9 +377,7 @@ class ActivityTracker(commands.Cog):
                 exc_info=True,
             )
 
-    # --- Фоновые задачи ---
-
-    # Реальный интервал ставится в cog_load через change_interval(...).
+    # Интервал из настроек применяется в cog_load.
     @tasks.loop(seconds=60)
     async def periodic_save(self) -> None:
         """
@@ -416,13 +389,11 @@ class ActivityTracker(commands.Cog):
         """
         logger.debug("periodic_save: Запуск периодического сохранения...")
         try:
-            # Вызываем метод обновления, который работает с self.current_activities
             await self.update_current_activities()
             logger.debug("periodic_save: Периодическое сохранение завершено.")
             await run_automatic_daily_report(self, flush=False)
             await run_automatic_monthly_report(self)
         except Exception as e:
-            # Логируем ошибку, но задача должна продолжать работать
             logger.error(f"Ошибка в задаче periodic_save: {e}", exc_info=True)
 
     @periodic_save.before_loop
@@ -442,7 +413,7 @@ class ActivityTracker(commands.Cog):
         except Exception as e:
             logger.error(f"Ошибка в before_periodic_save: {e}", exc_info=True)
 
-    @tasks.loop(time=time(hour=9, minute=0, tzinfo=UTC))  # 12:00 МСК (09:00 UTC)
+    @tasks.loop(time=time(hour=9, minute=0, tzinfo=UTC))  # 12:00 МСК
     async def monthly_report(self) -> None:
         """
         Выполняет автоматическую логику ежемесячного отчета.
@@ -452,7 +423,6 @@ class ActivityTracker(commands.Cog):
         отчета об активности за предыдущий месяц.
         """
         logger.info("monthly_report: Запуск автоматической задачи ежемесячного отчета...")
-        # Вызываем перенесенную логику
         await run_automatic_monthly_report(self)
         logger.info("monthly_report: Автоматическая задача ежемесячного отчета завершена.")
 
@@ -474,8 +444,7 @@ class ActivityTracker(commands.Cog):
         except Exception as e:
             logger.error(f"Ошибка в before_monthly_report: {e}", exc_info=True)
 
-    # Устанавливаем правильный часовой пояс для времени запуска (UTC)
-    @tasks.loop(time=time(hour=21, minute=0, tzinfo=UTC))  # 00:00 МСК (21:00 UTC пред. дня)
+    @tasks.loop(time=time(hour=21, minute=0, tzinfo=UTC))  # 00:00 МСК
     async def daily_report(self) -> None:
         """
         Выполняет автоматическую логику ежедневного отчета.
@@ -490,7 +459,6 @@ class ActivityTracker(commands.Cog):
             "daily_report: Запуск автоматической задачи ежедневного отчета... "
             f"(фактическое время: {now.strftime('%Y-%m-%d %H:%M:%S %Z')})"
         )
-        # Вызываем перенесенную логику
         await run_automatic_daily_report(self)
         now_end = datetime.now(MOSCOW_TZ)
         logger.info(
@@ -515,8 +483,6 @@ class ActivityTracker(commands.Cog):
         except Exception as e:
             logger.error(f"Ошибка в before_daily_report: {e}", exc_info=True)
 
-    # --- Команды ---
-
     @commands.hybrid_command(  # type: ignore[arg-type]
         name="activity", description="Показать текущую статистику игровой активности за сегодня."
     )
@@ -536,15 +502,12 @@ class ActivityTracker(commands.Cog):
             f"Команда /activity вызвана пользователем {ctx.author} "
             f"(ID: {ctx.author.id}), test_mode={test_mode}"
         )
-        # Обновляем текущие сессии перед показом статистики
         await self.update_current_activities()
         today_data = await self.data_manager.get_daily_stats(moscow_today())
 
-        # Генерация тестовых данных, если запрошено и реальных данных нет
         if not today_data and test_mode:
             logger.info("Генерация тестовых данных для /activity.")
             today_data = {ctx.author.id: {"Test Game 1": 3660, "Test Game 2": 1800}}
-            # Пытаемся добавить еще пару пользователей для теста
             if ctx.guild:
                 members = [m for m in ctx.guild.members if not m.bot and m.id != ctx.author.id][:2]
                 if len(members) > 0:
@@ -556,17 +519,14 @@ class ActivityTracker(commands.Cog):
             await safe_send(ctx, "Сегодня пока никто не играл в игры 😢", ephemeral=True)
             return
 
-        # Создаем и отправляем View
         view = ActivityView(self.bot, today_data, ctx=ctx, report_type="command")
         prefix = "**[ТЕСТ]** " if test_mode else ""
         message_content = f"{prefix}Статистика активности за сегодня:"
-        # Отправляем как обычное сообщение, чтобы кнопки были видны всем
+        # Кнопки статистики должны быть доступны всем участникам.
         message = await ctx.send(
             content=f"{message_content}\n{view.get_current_content()}", view=view
         )
-        view.message = message  # Сохраняем для таймаута
-
-    # --- Команды для ручного запуска отчетов ---
+        view.message = message  # Для отключения кнопок по таймауту
 
     @commands.hybrid_command(  # type: ignore[arg-type]
         name="report_daily", description="[Админ] Отправить отчет об активности за указанный день."
@@ -596,7 +556,7 @@ class ActivityTracker(commands.Cog):
             await safe_send_error(ctx, "Нельзя генерировать отчет за сегодня или будущую дату.")
             return
 
-        await ctx.defer(ephemeral=True)  # Даем боту время на генерацию
+        await ctx.defer(ephemeral=True)
         report_channel = ctx.channel if isinstance(ctx.channel, discord.TextChannel) else None
         success = await send_daily_report(
             target_date, self.bot, self.data_manager, channel=report_channel
@@ -645,7 +605,7 @@ class ActivityTracker(commands.Cog):
             )
             return
 
-        await ctx.defer(ephemeral=True)  # Даем боту время на генерацию
+        await ctx.defer(ephemeral=True)
         report_channel = ctx.channel if isinstance(ctx.channel, discord.TextChannel) else None
         success = await send_monthly_report(
             year, month, self.bot, self.data_manager, channel=report_channel

@@ -1,11 +1,4 @@
-"""Ког для обработки основных событий Discord и управления жизненным циклом бота.
-
-Музыкальная логика (авто-дисконнект из пустого канала, очистка плеера) больше
-**не** живёт в этом файле — её взял на себя ``cogs/music.py`` через слушатели
-``on_wavelink_inactive_player`` и ``on_voice_state_update``. Здесь остался
-только общий жизненный цикл бота: ``on_ready``, прощание с покинувшими сервер
-участниками и глобальный обработчик ошибок префиксных команд.
-"""
+"""Статус бота, выход участников с сервера и ошибки префиксных команд."""
 
 import logging
 
@@ -21,8 +14,7 @@ from utils.error_handler import (
 
 logger = logging.getLogger("bot.handlers.events")
 
-# Какие исключения мы считаем «штатными» для префиксных команд — их не нужно
-# валить в лог со стеком, достаточно ответа пользователю.
+# Для ожидаемых ошибок ввода и прав достаточно ответа пользователю.
 _KNOWN_PREFIX_ERRORS = (
     commands.MissingRequiredArgument,
     commands.BadArgument,
@@ -44,27 +36,16 @@ class Events(commands.Cog):
     """
 
     def __init__(self, bot: commands.Bot) -> None:
-        """Инициализирует ког для обработки событий.
-
-        Args:
-            bot: Экземпляр бота Discord.
-        """
+        """Сохраняет клиент Discord для обработки событий."""
         self.bot: commands.Bot = bot
 
     async def cog_unload(self) -> None:
-        """Вызывается при выгрузке кога.
-
-        Выполняет необходимые действия для корректного завершения работы кога.
-        """
+        """Отмечает выгрузку обработчика в журнале."""
         logger.info(f"Ког {self.__class__.__name__} выгружается")
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
-        """Событие: бот готов к работе.
-
-        Синк slash-команд переехал в ``MyBot.setup_hook`` (один раз за процесс),
-        поэтому здесь остаётся только логирование готовности и установка статуса.
-        """
+        """Обновляет статус после получения события готовности Discord."""
         logger.info(f"Бот {self.bot.user.name} (ID: {self.bot.user.id}) готов к работе.")
         logger.info(f"Версия discord.py: {discord.__version__}")
 
@@ -73,14 +54,7 @@ class Events(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member) -> None:
-        """Событие: участник покинул сервер.
-
-        Отправляет сообщение в канал #general или другой доступный канал,
-        уведомляя о выходе участника с сервера.
-
-        Args:
-            member: Участник, который покинул сервер.
-        """
+        """Сообщает о выходе участника в #general или в первом доступном канале."""
         try:
             channel = discord.utils.get(member.guild.text_channels, name="general")
             if not channel:
@@ -102,17 +76,10 @@ class Events(commands.Cog):
 
     @commands.Cog.listener()
     async def on_command_error(self, ctx: commands.Context, error: commands.CommandError) -> None:
-        """Глобальный обработчик ошибок для префиксных команд.
-
-        Тексты сообщений берём из общего :data:`utils.error_handler.ERROR_MESSAGES`,
-        чтобы пользователь видел одинаковые формулировки независимо от того,
-        дошёл ли запрос до ``@command_error_handler`` или упал раньше.
-        """
+        """Обрабатывает ошибки префиксных команд, возникшие до вызова их обработчиков."""
         if isinstance(error, commands.CommandNotFound):
             return
 
-        # Неизвестные программные баги логируем со стеком — пользователю
-        # уйдёт обобщённое «непредвиденная ошибка» из get_error_message.
         incident_id: str | None = None
         if not any(isinstance(error, etype) for etype in _KNOWN_PREFIX_ERRORS):
             incident_id = new_incident_id()
@@ -140,10 +107,6 @@ class Events(commands.Cog):
 
 
 async def setup(bot: commands.Bot) -> None:
-    """Добавляет ког Events к боту.
-
-    Args:
-        bot: Экземпляр discord.ext.commands.Bot.
-    """
+    """Регистрирует общие обработчики событий Discord."""
     await bot.add_cog(Events(bot))
     logger.info("Ког Events добавлен к боту.")

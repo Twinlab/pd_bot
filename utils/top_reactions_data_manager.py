@@ -1,15 +1,4 @@
-"""Менеджер данных для лидерборда сообщений с наибольшим числом реакций.
-
-Этот модуль управляет двумя таблицами: ReactedMessage (метаданные сообщения) и
-MessageReactor (записи о конкретных реакциях user × emoji). Поддерживает live-режим
-(полные данные через события Discord) и исторический режим (импорт из дампа DCE,
-где известен только суммарный счётчик реакций).
-
-Лидерборд для периодов:
-    - month: сообщения, опубликованные в текущем месяце.
-    - year: сообщения, опубликованные в текущем году.
-    - all: за всё время, объединяет live и исторические данные.
-"""
+"""Рейтинги сообщений и авторов по реакциям из Discord и исторических счётчиков."""
 
 import logging
 from dataclasses import dataclass
@@ -75,12 +64,7 @@ def _next_month(year: int, month: int) -> tuple[int, int]:
 
 
 def _to_datetime(value: Any) -> datetime:
-    """Приводит значение из raw SQL-результата к datetime.
-
-    Tortoise хранит DatetimeField в SQLite как ISO-строку, но через
-    ``execute_query`` мы обходим ORM-десериализацию и можем получить как
-    готовый datetime, так и строку. Принимаем оба варианта.
-    """
+    """Без преобразований ORM время из SQLite может прийти строкой или datetime."""
     if isinstance(value, datetime):
         return value
     if isinstance(value, str):
@@ -97,16 +81,11 @@ def resolve_period_range(
     month: int | None = None,
     timezone: tzinfo = UTC,
 ) -> tuple[datetime | None, datetime | None]:
-    """Возвращает диапазон ``[start, end)`` для фильтрации `posted_at`.
+    """Возвращает границы периода публикации в UTC, исключая правую границу.
 
-    Логика разрешения:
-        * ``period="all"`` без year/month → ``(None, None)`` — без фильтра.
-        * Указан ``year`` и ``month`` — конкретный месяц.
-        * Указан только ``year`` — весь год.
-        * Указан только ``month`` — этот месяц текущего года.
-        * Иначе — текущий месяц/год по ``period`` (как было раньше).
-
-    Все границы — в UTC, ``end`` исключительный (`__lt`).
+    Явные год и месяц имеют приоритет над ``period``. Месяц без года относится
+    к текущему году в ``timezone``, год без месяца охватывает весь год.
+    Для ``all`` без даты обе границы равны None.
     """
     if now is None:
         now = datetime.now(timezone)
@@ -148,11 +127,7 @@ class TopReactionsDataManager:
     """Управляет хранением и запросами для лидерборда реакций."""
 
     def __init__(self, content_preview_length: int = 200) -> None:
-        """Инициализирует менеджер.
-
-        Args:
-            content_preview_length: До какой длины обрезать content при сохранении.
-        """
+        """Задаёт предельную длину сохраняемого фрагмента сообщения."""
         self.content_preview_length = content_preview_length
         logger.info("Инициализация TopReactionsDataManager")
 
@@ -199,9 +174,7 @@ class TopReactionsDataManager:
             logger.error(f"Ошибка upsert_message {message_id}: {e}", exc_info=True)
 
     async def add_reactor(self, *, message_id: int, user_id: int, emoji: str) -> bool:
-        """Добавляет запись о реакции (message_id, user_id, emoji).
-
-        Идемпотентна — повторное добавление того же тройного ключа возвращает False.
+        """Сохраняет реакцию пользователя на сообщение.
 
         Args:
             message_id: ID сообщения.
@@ -209,7 +182,7 @@ class TopReactionsDataManager:
             emoji: Строковое представление эмодзи.
 
         Returns:
-            True если запись создана, False если уже существовала или произошла ошибка.
+            True, если запись создана. При дубликате или ошибке возвращает False.
         """
         try:
             _, created = await MessageReactor.get_or_create(
@@ -224,19 +197,14 @@ class TopReactionsDataManager:
             return False
 
     async def add_reactors_bulk(self, *, message_id: int, reactors: list[tuple[int, str]]) -> int:
-        """Bulk-вставка реакций. Идемпотентна за счёт ``ignore_conflicts``.
-
-        Используется на backfill старого сообщения, где обычный
-        ``add_reactor`` дал бы по запросу на каждую пару (user, emoji).
+        """Сохраняет список реакций, пропуская дубликаты.
 
         Args:
             message_id: ID сообщения.
             reactors: Список пар ``(user_id, emoji_str)``.
 
         Returns:
-            Количество переданных в запрос строк (НЕ число фактически вставленных:
-            ``bulk_create(ignore_conflicts=True)`` сам не сообщает, сколько было
-            пропущено как дубли). Возвращаем 0 только при ошибке БД.
+            Число переданных строк, включая дубликаты, или 0 при ошибке БД.
         """
         if not reactors:
             return 0
@@ -312,19 +280,15 @@ class TopReactionsDataManager:
         posted_at: datetime,
         reaction_count: int,
     ) -> bool:
-        """Импортирует историческое сообщение из дампа DCE (идемпотентно).
-
-        Не перезаписывает существующие live-записи: если сообщение уже есть в БД с
-        корректными live-данными, импорт пропускается. Это позволяет безопасно
-        перезапускать импорт.
+        """Импортирует сообщение, сохраняя приоритет реакций из Discord.
 
         Returns:
-            True если запись создана, False если уже существовала.
+            True только при создании сообщения. У существующего сообщения можно
+            заполнить отсутствующий счётчик, если нет записей о реакциях.
         """
         try:
             existing = await ReactedMessage.get_or_none(message_id=message_id)
             if existing is not None:
-                # Сохраняем historical_reaction_count только если live-данных ещё нет
                 if existing.historical_reaction_count is None:
                     has_live = await MessageReactor.filter(message_id=message_id).exists()
                     if not has_live:
@@ -363,33 +327,21 @@ class TopReactionsDataManager:
     ) -> list[LeaderboardEntry]:
         """Возвращает топ сообщений за указанный период.
 
-        Логика подсчёта:
-            - Live-счётчик: COUNT(DISTINCT user_id) из MessageReactor для message_id.
-            - Если live-счётчик > 0 — используем его.
-            - Иначе используем historical_reaction_count (для исторических сообщений).
-            - Если оба пустые — сообщение не попадает в выдачу.
-
-        Реализация — один проход с LEFT JOIN + GROUP BY + HAVING + ORDER BY на
-        стороне БД (вместо двух correlated subquery на каждую строку, как было
-        раньше). Стоимость не растёт линейно от размера ``message_reactors`` для
-        каждого сообщения — оптимизатор использует индексы по `(message_id)`.
+        Для каждого сообщения считаем уникальных участников, поставивших реакцию.
+        Если после фильтрации их нет, берём исторический счётчик. Сообщения
+        с нулевым результатом пропускаем.
 
         Args:
-            period: 'month', 'year' или 'all' — используется только если ни ``year``
-                ни ``month`` не указаны явно.
+            period: Текущий месяц, год или всё время, если дата не задана явно.
             limit: Сколько позиций вернуть.
-            year: Явный год для фильтра (например 2025). Если задан без ``month`` —
-                выдача за весь год.
+            year: Год отчёта. Без месяца охватывает весь год.
             month: Явный месяц 1–12. Без ``year`` берёт текущий год.
             author_id: Если задан, вернуть только сообщения этого автора.
             allowed_channel_ids: Разрешённые каналы. Пустой набор запрещает все,
                 None оставляет выборку без ограничения по каналам.
-            excluded_message_ids: Сообщения с этими id будут исключены из выдачи
-                (например, сообщение role-реакций). Может быть None или пустым.
-            excluded_user_ids: ID, которых не учитываем ни как авторов, ни как
-                реакторов (обычно — боты гилда).
-            ignore_self_reactions: Не учитывать реакции автора на своё сообщение
-                (фильтр в ON-условии джойна, чтобы строка сообщения сохранялась).
+            excluded_message_ids: ID служебных и других исключённых сообщений.
+            excluded_user_ids: Не учитывать сообщения и реакции этих участников.
+            ignore_self_reactions: Пропускать реакции автора на своё сообщение.
             timezone: Часовой пояс календарных границ месяца и года.
             strict: Передавать ошибку чтения вызывающему коду.
 
@@ -407,13 +359,11 @@ class TopReactionsDataManager:
                 timezone=timezone,
             )
 
-            # Параметры собираем строго в текстовом порядке SQL: сначала плейсхолдеры
-            # из ON-условия джойна, затем из WHERE, в конце — LIMIT.
+            # Порядок параметров соответствует порядку подстановки в ON, WHERE и LIMIT.
             params: list[object] = []
 
-            # Фильтр самореакций и ботов-реакторов живёт в ON-условии джойна, а не в
-            # WHERE: иначе сообщение, где единственный реактор отсеян, выпало бы из
-            # выдачи целиком (LEFT JOIN дал бы NULL, а WHERE по NULL — false).
+            # Фильтры в ON сохраняют сообщения с историческим счётчиком,
+            # даже если у них исключены все участники, поставившие реакции.
             self_join_filter = " AND mr.user_id != rm.author_id" if ignore_self_reactions else ""
             reactor_filter = ""
             if excluded_user_ids:
@@ -429,8 +379,7 @@ class TopReactionsDataManager:
             if start is not None and end is not None:
                 where_clauses.append("rm.posted_at >= ?")
                 where_clauses.append("rm.posted_at < ?")
-                # Наивный UTC под формат хранения posted_at: иначе tz-aware границу
-                # sqlite сериализует с "+00:00" и сравнение на границе периода ломается.
+                # posted_at хранится в UTC без суффикса часового пояса. Сравниваем в том же формате.
                 params.extend([start.replace(tzinfo=None), end.replace(tzinfo=None)])
             if author_id is not None:
                 where_clauses.append("rm.author_id = ?")
@@ -446,10 +395,6 @@ class TopReactionsDataManager:
 
             where_sql = " AND ".join(where_clauses)
 
-            # Один проход: LEFT JOIN тащит все записи о реакциях, GROUP BY
-            # по message_id агрегирует уникальных пользователей. HAVING отсекает
-            # сообщения без реакций (и без historical_reaction_count). ORDER BY
-            # сортирует по эффективному счётчику в самой БД.
             sql = f"""
                 SELECT
                     rm.message_id,
@@ -489,7 +434,6 @@ class TopReactionsDataManager:
                     count = int(historical)
                     is_hist = True
                 else:
-                    # HAVING-фильтр уже отсёк такие случаи, но на всякий — пропускаем.
                     continue
 
                 entries.append(
@@ -528,31 +472,19 @@ class TopReactionsDataManager:
     ) -> list[AuthorLeaderboardEntry]:
         """Возвращает топ авторов по сумме реакций на их сообщения.
 
-        Метрика автора — это **сумма** "эффективных счётчиков" каждого его
-        сообщения за выбранный период. Эффективный счётчик одного сообщения:
-
-            CASE WHEN live > 0 THEN live ELSE COALESCE(historical, 0) END,
-
-        где live = COUNT(DISTINCT user_id) из MessageReactor.
-
-        Пример: если у автора три сообщения с 3, 4 и 5 уникальными реакторами —
-        итог 12. Сообщения без реакций (live=0 и historical=NULL/0) не вносят
-        вклад и не учитываются в ``message_count``.
-
-        Сделано через сырой SQL (один проход с GROUP BY), чтобы не таскать
-        весь список сообщений в Python и иметь предсказуемую стоимость.
+        Суммируются счётчики отдельных сообщений по правилам ``get_leaderboard``.
+        Один участник может дать автору по одному баллу за каждое сообщение.
+        В ``message_count`` входят только сообщения с положительным счётчиком.
 
         Args:
-            period: 'month', 'year' или 'all' — используется только если ни ``year``
-                ни ``month`` не указаны явно.
+            period: Текущий месяц, год или всё время, если дата не задана явно.
             limit: Сколько авторов вернуть.
-            year: Явный год для фильтра.
-            month: Явный месяц 1–12.
-            allowed_channel_ids: Только общедоступные каналы; пустой набор запрещает все.
-            excluded_message_ids: Сообщения с этими id будут исключены из
-                агрегации.
-            excluded_user_ids: ID, которых не учитываем ни как авторов, ни как
-                реакторов (обычно — боты гилда).
+            year: Год отчёта. Без месяца охватывает весь год.
+            month: Явный месяц 1–12. Без ``year`` берёт текущий год.
+            allowed_channel_ids: Разрешённые каналы. Пустой набор запрещает все,
+                None оставляет выборку без ограничения по каналам.
+            excluded_message_ids: ID служебных и других исключённых сообщений.
+            excluded_user_ids: Не учитывать сообщения и реакции этих участников.
             ignore_self_reactions: Не учитывать реакции автора на своё сообщение.
             timezone: Часовой пояс календарных границ месяца и года.
             strict: Передавать ошибку чтения вызывающему коду.
@@ -570,9 +502,6 @@ class TopReactionsDataManager:
                 timezone=timezone,
             )
 
-            # Та же логика, что в get_leaderboard: при ignore_self_reactions
-            # самореакция автора не попадает в COUNT уникальных реакторов; ботов-
-            # реакторов отсекаем тем же ON-подобным фильтром в подзапросах.
             self_filter = (
                 " AND message_reactors.user_id != reacted_messages.author_id"
                 if ignore_self_reactions
@@ -584,8 +513,7 @@ class TopReactionsDataManager:
                 reactor_filter = f" AND message_reactors.user_id NOT IN ({ph})"
             subquery_filter = self_filter + reactor_filter
 
-            # Параметры — строго в текстовом порядке: два одинаковых коррелированных
-            # подзапроса (каждому свой набор плейсхолдеров ботов), затем WHERE, LIMIT.
+            # Каждый из двух подзапросов требует свой набор ID перед параметрами WHERE.
             params: list[object] = []
             if excluded_user_ids:
                 params.extend(excluded_user_ids)
@@ -612,9 +540,6 @@ class TopReactionsDataManager:
 
             where_sql = " AND ".join(where_clauses)
 
-            # Один проход: внутри SELECT считаем effective_count для каждой строки,
-            # снаружи группируем по author_id и суммируем. HAVING > 0 отсекает
-            # авторов, у которых ни одного "залайканного" сообщения нет.
             sql = f"""
                 SELECT
                     author_id,

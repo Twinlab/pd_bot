@@ -48,3 +48,20 @@ async def test_unlink_is_scoped_to_owner_and_selected_account(manager, game):
     assert await model.filter(discord_user_id=2).count() == 1
     with pytest.raises(AccountLinkError, match="уже отвязан"):
         await manager.remove_link(1, game, "123")
+
+
+async def test_readers_follow_add_and_remove_for_each_owner(
+    manager: ProfileAccountsDataManager,
+) -> None:
+    for owner in (1, 2):
+        await manager.add_link(owner, "dota", str(owner * 100), "Steam", limit=5)
+        await manager.add_link(owner, "cs", f"player-{owner}", f"Nick {owner}", limit=5)
+
+    assert await manager.get_dota_ids(1) == [100]
+    links = await manager.get_faceit_links(1)
+    assert [(link.faceit_player_id, link.nickname) for link in links] == [("player-1", "Nick 1")]
+
+    await manager.remove_link(1, "dota", "100")
+    await manager.remove_link(1, "cs", "player-1")
+    assert await manager.get_dota_ids(1) == []
+    assert await manager.get_faceit_links(1) == []

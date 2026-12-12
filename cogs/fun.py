@@ -1,14 +1,4 @@
-"""Развлекательный ког с различными командами для участников сервера.
-
-Этот модуль предоставляет набор развлекательных команд для участников Discord сервера:
-- deathbattle: Симуляция битвы между двумя пользователями
-- snipe: Показ последнего удаленного сообщения в канале
-- penis: Генерация случайного размера пениса для пользователя
-- avatar: Отображение аватара пользователя
-- quote: Случайная карточка из старой коллекции или сохранённых сообщений
-
-Также модуль отслеживает удаленные сообщения для функции snipe.
-"""
+"""Развлекательные команды, коллекция цитат и показ последнего удалённого сообщения."""
 
 import logging
 import random
@@ -36,7 +26,24 @@ from utils.tyan.history import TyanHistoryButton, send_tyan_history
 from utils.tyan.presentation import build_tyan_card
 from utils.tyan_data_manager import TyanDataManager
 
-logger: logging.Logger = logging.getLogger("bot.cogs.fun")  # Иерархическое имя логгера
+logger: logging.Logger = logging.getLogger("bot.cogs.fun")
+
+
+def _select_quote_group(groups: dict[str, list[QuoteRecord]], user: str | None) -> str | None:
+    """Выбирает группу цитат по имени папки, нику или отображаемому имени."""
+    if user is None:
+        return random.choice(list(groups)) if groups else None
+    if user in groups:
+        return user
+
+    query = user.casefold()
+    for key, records in groups.items():
+        if key.casefold() == query or any(
+            query in (record.author_name.casefold(), record.author_display_name.casefold())
+            for record in records
+        ):
+            return key
+    return None
 
 
 class FunCog(commands.Cog):
@@ -100,7 +107,6 @@ class FunCog(commands.Cog):
         Args:
             message: Удаленное сообщение Discord.
         """
-        # Блок try/except не нужен, т.к. ошибки listener не влияют на команды
         await save_deleted_message(message)
 
     @commands.hybrid_command(description="Запускает дезбаттл между двумя пользователями")
@@ -216,25 +222,18 @@ class FunCog(commands.Cog):
         except (ValueError, QuoteStoreError) as error:
             await safe_send_error(ctx, str(error))
             return
+
         if user is None:
             available_users = scan_quotes_folders()
-
             if not available_users:
                 await safe_send_error(ctx, "Цитаты не найдены.")
                 return
+            user = random.choice(available_users)
+        elif not validate_folder_exists(user):
+            await safe_send_error(ctx, f"Цитаты пользователя `{user}` не найдены.")
+            return
 
-            # Выбираем случайного пользователя
-            random_user = random.choice(available_users)
-            await send_random_quote_image(ctx, random_user, embed=False)
-
-        else:
-            # Проверяем существование пользователя
-            if not validate_folder_exists(user):
-                await safe_send_error(ctx, f"Цитаты пользователя `{user}` не найдены.")
-                return
-
-            # Отправляем случайную цитату указанного пользователя
-            await send_random_quote_image(ctx, user, embed=False)
+        await send_random_quote_image(ctx, user)
 
     async def _send_collected_quote(
         self, ctx: commands.Context, user: str | None, records: list[QuoteRecord]
@@ -254,39 +253,17 @@ class FunCog(commands.Cog):
                 f"user:{record.author_id}",
             )
             groups.setdefault(key, []).append(record)
-        selected = user
-        if selected is None and groups:
-            selected = random.choice(list(groups))
-        if selected not in groups:
-            selected = next(
-                (
-                    key
-                    for key, items in groups.items()
-                    if user is not None
-                    and (
-                        key.casefold() == user.casefold()
-                        or any(
-                            user.casefold()
-                            in {
-                                record.author_name.casefold(),
-                                record.author_display_name.casefold(),
-                            }
-                            or user == f"user:{record.author_id}"
-                            for record in items
-                        )
-                    )
-                ),
-                None,
-            )
+        selected = _select_quote_group(groups, user)
         if selected is None:
             await safe_send_error(ctx, "Доступных цитат этого автора пока нет.")
             return
+        # В общей группе старая папка участвует в выборе как один вариант.
         pool: list[QuoteRecord | None] = list(groups[selected])
         if selected in legacy:
             pool.append(None)
         chosen = random.choice(pool)
         if chosen is None:
-            await send_random_quote_image(ctx, selected, embed=False)
+            await send_random_quote_image(ctx, selected)
         else:
             await self.quotes.send_record(ctx, chosen)
 

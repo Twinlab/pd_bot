@@ -356,7 +356,7 @@ class TestTwitchAPI:
         """Тестирует get_users с несколькими чанками пользователей."""
         # Создаем список из 150 пользователей (больше лимита в 100)
         usernames = [f"user{i}" for i in range(150)]
-        
+
         # Ответы для двух чанков
         response1 = {"data": [{"id": f"{i}", "login": f"user{i}"} for i in range(100)]}
         response2 = {"data": [{"id": f"{i}", "login": f"user{i}"} for i in range(100, 150)]}
@@ -369,7 +369,7 @@ class TestTwitchAPI:
             assert len(result) == 150
             assert result == response1["data"] + response2["data"]
             assert mock_request.call_count == 2
-            
+
             # Проверяем параметры вызовов
             calls = mock_request.call_args_list
             assert calls[0][0] == ("users", {"login": usernames[:100]})
@@ -429,7 +429,7 @@ class TestTwitchAPI:
         """Тестирует get_streams с несколькими чанками пользователей."""
         # Создаем список из 150 ID пользователей
         user_ids = [str(i) for i in range(150)]
-        
+
         # Ответы для двух чанков
         response1 = {"data": [{"id": f"stream{i}", "user_id": str(i)} for i in range(50)]}
         response2 = {"data": [{"id": f"stream{i}", "user_id": str(i)} for i in range(100, 120)]}
@@ -562,29 +562,29 @@ class TestTwitchAPIIntegration:
     async def test_token_refresh_during_request(self) -> None:
         """Тестирует обновление токена во время запроса."""
         api = TwitchAPI("test_id", "test_secret")
-        
+
         mock_session = MagicMock(spec=aiohttp.ClientSession)
-        
+
         # Первый запрос возвращает 401 (токен истек)
         expired_response = MagicMock()
         expired_response.status = 401
         expired_response.__aenter__ = AsyncMock(return_value=expired_response)
         expired_response.__aexit__ = AsyncMock(return_value=None)
-        
+
         # Запрос нового токена
         token_response = MagicMock()
         token_response.status = 200
         token_response.json = AsyncMock(return_value={"access_token": "new_token", "expires_in": 3600})
         token_response.__aenter__ = AsyncMock(return_value=token_response)
         token_response.__aexit__ = AsyncMock(return_value=None)
-        
+
         # Повторный запрос с новым токеном
         success_response = MagicMock()
         success_response.status = 200
         success_response.json = AsyncMock(return_value={"data": [{"id": "123"}]})
         success_response.__aenter__ = AsyncMock(return_value=success_response)
         success_response.__aexit__ = AsyncMock(return_value=None)
-        
+
         mock_session.get.side_effect = [expired_response, success_response]
         mock_session.post.return_value = token_response
 
@@ -592,9 +592,9 @@ class TestTwitchAPIIntegration:
             api.session = mock_session
             api.access_token = "old_token"
             api.token_expires_at = 999  # Токен уже истек
-            
+
             result = await api._make_request("users")
-            
+
             assert result == {"data": [{"id": "123"}]}
             assert api.access_token == "new_token"
             assert mock_session.get.call_count == 2

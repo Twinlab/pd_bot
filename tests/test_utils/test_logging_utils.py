@@ -43,7 +43,6 @@ class TestJsonFormatter:
         # Форматируем запись
         formatted = formatter.format(record)
 
-        # Проверяем, что результат - валидный JSON
         log_data = json.loads(formatted)
 
         # Проверяем содержимое
@@ -76,7 +75,6 @@ class TestJsonFormatter:
         # Форматируем запись
         formatted = formatter.format(record)
 
-        # Проверяем, что результат - валидный JSON
         log_data = json.loads(formatted)
 
         # Проверяем содержимое
@@ -108,7 +106,6 @@ class TestJsonFormatter:
         # Форматируем запись
         formatted = formatter.format(record)
 
-        # Проверяем, что результат - валидный JSON
         log_data = json.loads(formatted)
 
         # Проверяем содержимое
@@ -214,14 +211,11 @@ class TestSetupLogging:
         with patch("utils.logging_utils.logger") as mock_logger, patch(
             "utils.logging_utils.logging.FileHandler"
         ) as mock_file_handler, patch("utils.logging_utils.logging.getLogger") as mock_get_logger:
-            # Настраиваем моки
             mock_root_logger = MagicMock()
             mock_get_logger.return_value = mock_root_logger
 
-            # Вызываем функцию
             log_path = setup_logging(log_dir=str(log_dir))
 
-            # Проверяем результат
             assert log_path.parent == log_dir
             assert log_path.name.endswith(".log")
             mock_logger.info.assert_called()
@@ -254,11 +248,9 @@ class TestSetupLogging:
         ) as mock_formatter, patch(
             "utils.logging_utils.logging.getLogger"
         ) as mock_get_logger:
-            # Настраиваем моки
             mock_root_logger = MagicMock()
             mock_get_logger.return_value = mock_root_logger
 
-            # Вызываем функцию
             setup_logging(
                 log_dir=str(log_dir),
                 log_level=logging.DEBUG,
@@ -266,7 +258,6 @@ class TestSetupLogging:
                 enable_console_logs=enable_console_logs,
             )
 
-            # Проверяем результат
             mock_file_handler.assert_called_once()
 
             if enable_json_logs:
@@ -289,11 +280,9 @@ class TestSetupLogging:
         with patch("pathlib.Path.symlink_to", side_effect=OSError("Test error")), patch(
             "utils.logging_utils.logger"
         ) as mock_logger, patch("utils.logging_utils.logging.getLogger") as mock_get_logger:
-            # Настраиваем моки
             mock_root_logger = MagicMock()
             mock_get_logger.return_value = mock_root_logger
 
-            # Вызываем функцию
             setup_logging(log_dir=str(log_dir))
 
             # Проверяем, что ошибка обработана

@@ -1,8 +1,6 @@
-"""Безопасная загрузка картинок (аватар/арт героя/иконки предметов/сплеши карт).
+"""Загрузка и кэширование изображений для карточек матчей.
 
-Картинки повторяются между вызовами (один герой, одни и те же предметы), поэтому
-держим in-memory кэш по URL. Любая ошибка сети/HTTP → None: карточка обязана
-рисоваться даже без внешних изображений (рендер подставит фолбэк).
+Если изображение недоступно, рендер использует запасной фон или заглушку.
 """
 
 import asyncio
@@ -53,14 +51,7 @@ async def close_session() -> None:
 
 
 async def fetch_image_bytes(url: str | None) -> bytes | None:
-    """Скачивает байты картинки по URL с in-memory кэшем; None при любой ошибке.
-
-    Args:
-        url: Полный URL картинки (или None/пустая строка → сразу None).
-
-    Returns:
-        Сырые байты изображения или None, если URL пуст или загрузка не удалась.
-    """
+    """Загружает изображение с кэшированием по URL или возвращает None при сбое."""
     if not url:
         return None
     if url in _cache:
@@ -95,14 +86,7 @@ async def fetch_image_bytes(url: str | None) -> bytes | None:
 
 
 def load_map_image(map_name: str) -> bytes | None:
-    """Читает забандленный сплеш карты CS (``assets/maps/<map>.jpg``); None, если нет файла.
-
-    Args:
-        map_name: Имя карты без префикса ``de_`` (например ``dust2``).
-
-    Returns:
-        Байты картинки или None — тогда рендер нарисует procedural-фолбэк.
-    """
+    """Читает локальное изображение карты CS2 по имени без префикса ``de_``."""
     for ext in ("jpg", "jpeg", "png", "webp"):
         path = _MAPS_DIR / f"{map_name}.{ext}"
         if path.exists():
@@ -115,13 +99,6 @@ def load_map_image(map_name: str) -> bytes | None:
 
 
 def item_image_url(item_name: str) -> str:
-    """Строит URL иконки предмета Dota из его ``name`` (``item_blink`` → Valve cdn).
-
-    Args:
-        item_name: Внутреннее имя предмета вида ``item_blink``.
-
-    Returns:
-        URL PNG-иконки на Valve cdn.
-    """
+    """Строит ссылку на иконку по внутреннему имени предмета Dota, например ``item_blink``."""
     short = item_name.removeprefix("item_")
     return f"https://cdn.cloudflare.steamstatic.com/apps/dota2/images/dota_react/items/{short}.png"

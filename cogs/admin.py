@@ -1,13 +1,4 @@
-"""
-Административный ког с командами для управления ботом и сервером.
-
-Этот модуль содержит команды для администраторов сервера Discord, такие как:
-- Очистка сообщений в каналах (с обходом ограничения в 14 дней)
-- Исключение пользователей с сервера
-- Перезапуск бота (только для владельца)
-
-Команды имеют проверки прав доступа и защиту от злоупотреблений.
-"""
+"""Административные команды очистки чата, исключения участников и перезапуска бота."""
 
 import asyncio
 import datetime
@@ -21,7 +12,7 @@ from discord.ext import commands
 from config import get_settings
 from utils.error_handler import command_error_handler, safe_send
 
-logger: logging.Logger = logging.getLogger("bot.cogs.admin")  # Используем иерархическое имя логгера
+logger: logging.Logger = logging.getLogger("bot.cogs.admin")
 
 
 class AdminCog(commands.Cog):
@@ -41,8 +32,7 @@ class AdminCog(commands.Cog):
             bot: Экземпляр бота discord.ext.commands.Bot.
         """
         self.bot: commands.Bot = bot
-        # Словарь для отслеживания времени последней очистки {channel_id: (timestamp, count)}
-        # Используется для предотвращения спама командой clear
+        # Время и размер последней очистки в каждом канале.
         self.recent_purges: dict[int, tuple[float, int | None]] = {}
 
     async def _clear_messages_helper(
@@ -73,48 +63,40 @@ class AdminCog(commands.Cog):
             """
             return user is None or msg.author == user
 
-        # Discord API позволяет массово удалять только сообщения не старше N дней
         settings = get_settings()
         days_limit = settings.limits.discord_api_days_limit
         cutoff_date = datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=days_limit)
 
         messages_to_delete = []
-        # Собираем историю сообщений (берем с запасом, т.к. будем фильтровать)
-        if isinstance(ctx.channel, (discord.TextChannel, discord.Thread)):  # Проверка типа канала
+        # Берём сообщения с запасом на случай фильтрации по автору.
+        if isinstance(ctx.channel, (discord.TextChannel, discord.Thread)):
             async for msg in ctx.channel.history(limit=count * settings.limits.history_multiplier):
                 if check(msg):
                     messages_to_delete.append(msg)
                     if len(messages_to_delete) >= count:
-                        break  # Набрали нужное количество
+                        break
         else:
-            # Канал не поддерживает историю или удаление сообщений
             logger.warning(
                 f"Канал {ctx.channel.id} типа {type(ctx.channel)} "
                 "не поддерживает удаление сообщений."
             )
             return 0
 
-        if not messages_to_delete:  # Если нечего удалять
+        if not messages_to_delete:
             return 0
 
-        # Разделяем сообщения на "новые" (можно удалить пачкой) и "старые" (удаляем по одному)
         recent_messages = [msg for msg in messages_to_delete if msg.created_at > cutoff_date]
         old_messages = [msg for msg in messages_to_delete if msg.created_at <= cutoff_date]
 
         deleted_count = 0
 
-        # Массовое удаление недавних сообщений
-        if recent_messages and isinstance(
-            ctx.channel, (discord.TextChannel, discord.Thread)
-        ):  # Проверка типа канала
+        if recent_messages and isinstance(ctx.channel, (discord.TextChannel, discord.Thread)):
             try:
-                # delete_messages не возвращает значение, всегда возвращает None
+                # Discord не возвращает число удалённых сообщений при массовой очистке.
                 await ctx.channel.delete_messages(recent_messages)
-                # Считаем, что все сообщения были удалены успешно
                 deleted_count += len(recent_messages)
             except discord.HTTPException as e:
                 logger.warning(f"Не удалось массово удалить сообщения, пробуем по одному: {e}")
-                # Если пачковое удаление не удалось, пробуем удалить по одному
                 for msg in recent_messages:
                     try:
                         await msg.delete()
@@ -126,16 +108,13 @@ class AdminCog(commands.Cog):
                             f"Не удалось удалить новое сообщение {msg.id} по одному: {e_single}"
                         )
 
-        # Удаление старых сообщений по одному
         for msg in old_messages:
             try:
                 await msg.delete()
                 deleted_count += 1
-                await asyncio.sleep(
-                    settings.timeouts.old_message_delete_delay
-                )  # Задержка между удалениями старых сообщений
+                await asyncio.sleep(settings.timeouts.old_message_delete_delay)
             except discord.NotFound:
-                pass  # Сообщение уже удалено
+                pass
             except Exception as e:
                 logger.warning(f"Не удалось удалить старое сообщение {msg.id}: {e}")
 
@@ -177,13 +156,11 @@ class AdminCog(commands.Cog):
             await safe_send(ctx, message, ephemeral=True)
             return
 
-        # Защита от спама командой clear
         channel_id = ctx.channel.id
         current_time = time.monotonic()
 
         if channel_id in self.recent_purges:
             last_time, last_count = self.recent_purges[channel_id]
-            # Блокируем повторный вызов с count > threshold, если прошло < purge_rate_limit секунд
             if (
                 last_count is not None
                 and current_time - last_time < settings.timeouts.purge_rate_limit
@@ -201,20 +178,15 @@ class AdminCog(commands.Cog):
 
         is_slash = hasattr(ctx, "interaction") and ctx.interaction is not None
         if is_slash:
-            await ctx.defer(ephemeral=True)  # Отложенный ответ, видимый только автору
+            await ctx.defer(ephemeral=True)
 
-        # Запоминаем время и количество для защиты от спама
         self.recent_purges[channel_id] = (current_time, count)
-
-        # Выполняем фактическое удаление
         deleted_count = await self._clear_messages_helper(ctx, count=count, user=user)
 
-        # Формируем и отправляем сообщение о результате
         message = settings.messages.success["purge_complete"].format(count=deleted_count)
         if user:
             message += f" пользователя {user.display_name}"
 
-        # Отправляем подтверждение (эфемерное для slash, удаляемое через 5 сек для префиксных)
         await safe_send(
             ctx,
             message + ".",
@@ -251,7 +223,6 @@ class AdminCog(commands.Cog):
             member: Пользователь для кика (@упоминание или ID).
             reason: Причина кика (опционально).
         """
-        # Проверка иерархии ролей: нельзя кикнуть пользователя с ролью выше или равной вашей
         if (
             member.top_role.position >= ctx.author.top_role.position
             and ctx.author.id != ctx.guild.owner_id
@@ -262,14 +233,12 @@ class AdminCog(commands.Cog):
                 ephemeral=True,
             )
             return
-        # Проверка иерархии ролей: бот не может кикнуть пользователя с ролью выше или равной своей
         if member.top_role.position >= ctx.guild.me.top_role.position:
             await safe_send(
                 ctx, "У бота недостаточно прав для кика этого участника.", ephemeral=True
             )
             return
 
-        # Пытаемся отправить личное сообщение пользователю о кике
         try:
             await member.send(f"Вы были кикнуты с сервера **{ctx.guild.name}**. Причина: {reason}")
         except discord.Forbidden:
@@ -280,10 +249,8 @@ class AdminCog(commands.Cog):
         except Exception as dm_error:
             logger.error(f"Ошибка при отправке DM пользователю {member} при кике: {dm_error}")
 
-        # Выполняем кик
         await member.kick(reason=f"Кикнут {ctx.author.name}: {reason}")
 
-        # Отправляем подтверждение в канал
         await safe_send(
             ctx, f"Пользователь {member.mention} ({member.name}) был кикнут. Причина: {reason}"
         )
@@ -317,7 +284,7 @@ class AdminCog(commands.Cog):
             await ctx.send(message_content)
 
         logger.info("Получена команда перезапуска. Завершаем работу...")
-        await asyncio.sleep(1)  # Даем время на отправку сообщения
+        await asyncio.sleep(1)  # Даём Discord время отправить подтверждение до отключения.
         await self.bot.close()
 
     async def cog_unload(self) -> None:
