@@ -380,19 +380,11 @@ class ActivityConfig(BaseModel):
 
 
 class WrappedScheduleConfig(BaseModel):
-    """Расписание автоматических wrapped-постов (время — по МСК).
+    """Время публикаций Wrapped по Москве.
 
-    Месячный пост триггерится 1-го числа существующей задачей активности;
-    годовой и персональный — отдельной ежедневной проверкой даты.
-
-    Attributes:
-        hour: Час запуска (МСК).
-        minute: Минута запуска (МСК).
-        yearly_month: Месяц годового серверного wrapped.
-        yearly_day: День годового серверного wrapped.
-        personal_month: Месяц персональной ЛС-рассылки.
-        personal_day: День персональной ЛС-рассылки.
-        personal_enabled: Включена ли персональная рассылка в ЛС.
+    Месячный отчёт выходит первого числа за предыдущий месяц.
+    По умолчанию годовой пост и личная рассылка назначены на одно время
+    31 декабря. Оба отчёта используют данные за год, к которому относится дата отправки.
     """
 
     hour: int = 12
@@ -400,7 +392,7 @@ class WrappedScheduleConfig(BaseModel):
     yearly_month: int = 12
     yearly_day: int = 31
     personal_month: int = 12
-    personal_day: int = 25
+    personal_day: int = 31
     personal_enabled: bool = True
 
 

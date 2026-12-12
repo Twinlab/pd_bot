@@ -16,6 +16,7 @@ from utils.wrapped.builder import (
     Nomination,
     PersonalWrapped,
     ServerWrapped,
+    build_personal_cards,
     build_personal_wrapped,
     build_server_wrapped,
 )
@@ -115,6 +116,7 @@ async def test_personal_uses_one_snapshot_and_zero_baseline():
             AsyncMock(side_effect=[snapshot(), snapshot(messages=0)]),
         ) as read,
         patch("utils.wrapped.monthly.moscow_today", return_value=date(2027, 1, 1)),
+        patch("utils.wrapped_data_manager.WrappedDataManager.get_tyan_days", return_value={}),
     ):
         result = await build_personal_wrapped(
             user_id=1,
@@ -128,6 +130,37 @@ async def test_personal_uses_one_snapshot_and_zero_baseline():
     assert result.game_seconds == sum(value for _, value in result.top_games)
     assert result.message_rank == 1
     assert result.footnote == "Данные с 1 января"
+
+
+async def test_personal_preview_uses_the_same_eligible_cohort_as_delivery():
+    data = MonthlySnapshot(
+        users={uid: UserTotals(uid, 100, 5 * 3600) for uid in (1, 2, 3, 4)},
+        games={5: {"Dota 2": 200 * 3600}},
+        active_months={1: 6, 2: 6, 5: 6},
+    )
+    mgr = TopReactionsDataManager()
+    mgr.get_top_authors = AsyncMock(return_value=[])
+    with (
+        patch("utils.wrapped_data_manager.WrappedDataManager.get_year", return_value=data),
+        patch(
+            "utils.wrapped_data_manager.WrappedDataManager.get_tyan_days",
+            return_value={1: 60, 3: 60, 4: 60},
+        ),
+        patch("utils.time_utils.moscow_today", return_value=date(2026, 12, 31)),
+    ):
+        members = {1, 2, 5}
+        batch = await build_personal_cards(year=2026, member_ids=members, reactions_mgr=mgr)
+        manual = await build_personal_wrapped(
+            user_id=1, year=2026, member_ids=members, reactions_mgr=mgr
+        )
+        inactive = await build_personal_wrapped(
+            user_id=5, year=2026, member_ids=members, reactions_mgr=mgr
+        )
+    assert set(batch) == {1, 2}
+    assert batch[1] == manual
+    assert manual.title == "в поисках той самой"
+    assert inactive.title is None
+    assert inactive.favorite_game == "Dota 2"
 
 
 def fixture():
@@ -198,6 +231,34 @@ def test_personal_centering_rank_hash_and_hidden_comparisons():
     assert abs((bbox[0] + bbox[2]) / 2 - 600) <= 1
 
 
+def test_pd_room_header_and_yearly_decorations():
+    personal = PersonalWrapped(1, "2026 год", 100, 200, 300, 10, None, title="папа конфы")
+    annual = fixture()
+    monthly = replace(annual, scope="monthly", period_label="Декабрь 2026")
+    labels = []
+    original = cards._Canvas.text
+
+    def record(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        labels.append(args[2])
+
+    with patch.object(cards._Canvas, "text", record):
+        member = cards._personal(personal, "Кот на миде", {})
+        server = cards._server(annual, {}, {})
+        month = cards._server(monthly, {}, {})
+
+    assert labels.count("PD Room") == 3
+    assert labels.count("папа конфы") == 1
+    assert not any("wrapped" in text.casefold() for text in labels)
+    assert labels[labels.index("Кот на миде") + 1 : labels.index("СООБЩЕНИЯ")] == ["папа конфы"]
+    branch = (0, 170, 270, 460)
+    assert member.image.crop(branch).tobytes() == server.image.crop(branch).tobytes()
+    assert server.image.crop(branch).tobytes() != month.image.crop(branch).tobytes()
+    assert server.image.height > month.image.height
+    for canvas in (member, server, month):
+        check_boxes(canvas)
+
+
 def test_largest_counts_remain_inside_canvas():
     data = replace(
         fixture(),
@@ -244,5 +305,6 @@ def test_personal_layout_handles_extremes() -> None:
         message_rank=2,
         voice_rank=1,
         reaction_rank=3,
+        title="я тут чисто послушать",
     )
     check_boxes(cards._personal(data, "Длинный ник " * 30, {}))

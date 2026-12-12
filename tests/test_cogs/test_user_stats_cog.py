@@ -9,7 +9,9 @@ import discord
 import pytest
 
 from cogs.user_stats import UserStatsTracker
+from utils.user_stats_data_manager import UserTotals
 from utils.wrapped.delivery import DeliveryResult, WrappedDelivery, WrappedPeriod
+from utils.wrapped_data_manager import MonthlySnapshot
 
 
 async def test_wrapped_scheduler_keeps_directions_independent():
@@ -102,6 +104,7 @@ async def test_personal_resume_sends_only_unfinished_recipient(tmp_path):
     guild = MagicMock()
     tracker.bot.guilds = [guild]
     tracker.reactions_manager = MagicMock()
+    tracker.reactions_manager.get_top_authors = AsyncMock(return_value=[])
     tracker._fetch_avatar = AsyncMock(return_value=None)
     tracker._footnote = MagicMock(return_value=None)
     users = {}
@@ -126,30 +129,48 @@ async def test_personal_resume_sends_only_unfinished_recipient(tmp_path):
             yield message
 
     users[3].create_dm.return_value.history.side_effect = empty_history
-    snapshot = SimpleNamespace(
-        users={uid: SimpleNamespace(messages=1, voice_seconds=0) for uid in users}
+    snapshot = MonthlySnapshot(
+        users={uid: UserTotals(uid, 100, 5 * 3600) for uid in users},
+        games={},
+        active_months={1: 6, 3: 6},
     )
     cfg = SimpleNamespace(data_since=None, dm_send_delay=0)
-    current = datetime(2026, 12, 25, 9, 2, tzinfo=UTC)
+    current = datetime(2026, 12, 31, 9, 2, tzinfo=UTC)
     with (
         patch("utils.wrapped.delivery.datetime", wraps=datetime) as clock,
         patch("cogs.user_stats.get_settings", return_value=SimpleNamespace(user_stats=cfg)),
         patch(
             "cogs.user_stats.WrappedDataManager.get_year", new=AsyncMock(return_value=snapshot)
-        ) as discover,
-        patch("cogs.user_stats.build_personal_wrapped", autospec=True),
-        patch("cogs.user_stats.render_personal_card", return_value=b"png"),
+        ) as read_year,
+        patch("cogs.user_stats.WrappedDataManager.get_tyan_days", return_value={3: 60}) as days,
+        patch("cogs.user_stats.render_personal_card", return_value=b"png") as render,
     ):
         clock.now.return_value = current
         tracker.wrapped_delivery = WrappedDelivery(tmp_path / "wrapped.json")
         await tracker._broadcast_personal_wrapped(2026)
+        read_year.assert_awaited_once_with(2026)
+        days.assert_awaited_once_with(2026)
+        tracker.reactions_manager.get_top_authors.assert_awaited_once()
         tracker.wrapped_delivery = WrappedDelivery(tmp_path / "wrapped.json")
         clock.now.return_value = current + timedelta(minutes=5)
         await tracker._broadcast_personal_wrapped(2026)
     users[1].create_dm.return_value.send.assert_awaited_once()
+    sent = users[1].create_dm.return_value.send.await_args.kwargs
+    assert sent["content"] == (
+        "здарова, вот твои персональные итоги года в pd room. "
+        "спасибо что ты с нами и будь счастлив в новом году!"
+    )
+    assert sent["file"].filename == "pd-wrapped-personal-2026-1.png"
     users[2].create_dm.return_value.send.assert_awaited_once()
     assert users[3].create_dm.return_value.send.await_count == 2
-    discover.assert_awaited_once_with(2026)
+    assert read_year.await_count == days.await_count == 2
+    assert tracker.reactions_manager.get_top_authors.await_count == 2
+    assert [(call.args[0].user_id, call.args[0].title) for call in render.call_args_list] == [
+        (1, "глэк"),
+        (2, "наш пацан"),
+        (3, "в поисках той самой"),
+        (3, "в поисках той самой"),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -341,8 +362,13 @@ async def test_daily_transfer_waits_for_pending_voice() -> None:
     assert tracker._pending_voice == {(123, date(2026, 9, 19)): 120}
 
 
-@pytest.mark.asyncio
-async def test_wrapped_post_uses_one_summary_and_link_button(tmp_path) -> None:
+@pytest.mark.parametrize(
+    ("scope", "month", "caption"),
+    [("yearly", None, "🎉 Итоги года в PD Room"), ("monthly", 8, "🎉 Итоги месяца в PD Room")],
+)
+async def test_wrapped_post_uses_one_summary_and_link_button(
+    tmp_path, scope, month, caption
+) -> None:
     """Карточка и кнопка относятся к одному снимку; упоминания выключены."""
     from utils.wrapped.builder import ServerWrapped
 
@@ -354,8 +380,8 @@ async def test_wrapped_post_uses_one_summary_and_link_button(tmp_path) -> None:
     channel.send = AsyncMock(return_value=SimpleNamespace(id=456))
     tracker._report_channel = MagicMock(return_value=channel)
     summary = ServerWrapped(
-        "Август 2026",
-        "monthly",
+        "Август 2026" if month else "2026 год",
+        scope,
         10,
         60,
         3601,
@@ -364,10 +390,11 @@ async def test_wrapped_post_uses_one_summary_and_link_button(tmp_path) -> None:
     )
     tracker._server_summary = AsyncMock(return_value=summary)
     tracker._render_summary = AsyncMock(return_value=b"png")
-    assert await tracker._post_server_wrapped("monthly", 2026, 8) == DeliveryResult.SENT
-    tracker._server_summary.assert_awaited_once_with("monthly", 2026, 8)
+    assert await tracker._post_server_wrapped(scope, 2026, month) == DeliveryResult.SENT
+    tracker._server_summary.assert_awaited_once_with(scope, 2026, month)
     tracker._render_summary.assert_awaited_once_with(summary)
     sent = channel.send.await_args.kwargs
+    assert sent["content"] == caption
     assert sent["view"].children[0].url == summary.message_url
     assert sent["allowed_mentions"].everyone is False
     assert sent["allowed_mentions"].users is False

@@ -208,8 +208,8 @@ user_stats:
     minute: 2                 # 12:02 — после отчётов по играм (12:00) и реакциям (12:01)
     yearly_month: 12          # Когда постить годовой серверный wrapped
     yearly_day: 31
-    personal_month: 12        # Когда рассылать персональный wrapped в ЛС
-    personal_day: 25
+    personal_month: 12        # Личные итоги выходят вместе с серверными
+    personal_day: 31
     personal_enabled: true
 
 dota:

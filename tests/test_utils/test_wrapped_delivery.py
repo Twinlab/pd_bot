@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import discord
 import pytest
 
+from config import get_settings
 from config.settings import WrappedScheduleConfig
 from utils.wrapped.delivery import (
     HISTORY_LIMIT,
@@ -84,6 +85,46 @@ def test_schedule_respects_activation_and_moscow_boundary():
     assert scheduled_periods(schedule, activation, slot - timedelta(seconds=1)) == []
     assert scheduled_periods(schedule, activation, slot) == [MONTH]
     assert scheduled_periods(schedule, slot, slot + timedelta(days=1)) == []
+
+
+def test_yearly_and_personal_share_the_december_31_moscow_slot():
+    schedule = get_settings().user_stats.schedule
+    assert schedule == WrappedScheduleConfig()
+    activation = datetime(2026, 12, 24, tzinfo=UTC)
+    slot = datetime(2026, 12, 31, 9, 2, tzinfo=UTC)
+    january = datetime(2027, 1, 1, 9, 2, tzinfo=UTC)
+    yearly = WrappedPeriod(kind="yearly", year=2026)
+    personal = WrappedPeriod(kind="personal", year=2026)
+
+    assert scheduled_periods(schedule, activation, slot - timedelta(seconds=1)) == []
+    assert set(scheduled_periods(schedule, activation, slot)) == {yearly, personal}
+    assert scheduled_periods(schedule, slot, january) == [
+        WrappedPeriod(kind="monthly", year=2026, month=12)
+    ]
+    disabled = schedule.model_copy(update={"personal_enabled": False})
+    assert scheduled_periods(disabled, activation, slot) == [yearly]
+
+
+async def test_december_deliveries_resume_independently_after_new_year(tmp_path, channel):
+    schedule = WrappedScheduleConfig()
+    slot = datetime(2026, 12, 31, 9, 2, tzinfo=UTC)
+    restart = datetime(2027, 1, 2, 10, tzinfo=UTC)
+    path = tmp_path / "wrapped.json"
+    initial = WrappedDelivery(path, activated_at=slot - timedelta(days=1))
+    yearly = WrappedPeriod(kind="yearly", year=2026)
+    personal = WrappedPeriod(kind="personal", year=2026)
+    december = WrappedPeriod(kind="monthly", year=2026, month=12)
+    assert set(await initial.due_periods(schedule, now=slot)) == {yearly, personal}
+    await deliver(initial, channel, period=yearly, now=slot)
+
+    service = WrappedDelivery(path, activated_at=restart)
+    assert set(await service.due_periods(schedule, now=restart)) == {personal, december}
+    await service.personal_recipients(2026, AsyncMock(return_value=[1]), now=restart)
+    await deliver(service, channel, period=personal, recipient_id=1, now=restart)
+    assert channel.send.await_args.kwargs["file"].filename == "pd-wrapped-personal-2026-1.png"
+
+    resumed = WrappedDelivery(path, activated_at=restart)
+    assert await resumed.due_periods(schedule, now=restart + timedelta(minutes=5)) == [december]
 
 
 def test_yearly_and_personal_use_configured_day_and_existing_current_year():

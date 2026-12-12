@@ -1,12 +1,13 @@
 """Согласованные снимки статистики за месяц или год для Wrapped."""
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 
+from tortoise.functions import Count
 from tortoise.transactions import in_transaction
 
-from utils.models import DailyActivity, DailyUserStats, MonthlyActivity, MonthlyUserStats
+from utils.models import DailyActivity, DailyUserStats, MonthlyActivity, MonthlyUserStats, TyanRoll
 from utils.user_stats_data_manager import UserStatsDataManager, UserTotals
 
 
@@ -18,6 +19,7 @@ class MonthlySnapshot:
     games: dict[int, dict[str, int]]
     user_months: frozenset[int] = frozenset()
     game_months: frozenset[int] = frozenset()
+    active_months: dict[int, int] = field(default_factory=dict)
 
 
 class WrappedDataManager:
@@ -42,6 +44,16 @@ class WrappedDataManager:
         date(year, 1, 1)
         return await self._read(year, None)
 
+    async def get_tyan_days(self, year: int) -> dict[int, int]:
+        """Считает дни с выдачей /tyan за календарный год для всех участников."""
+        rows = (
+            await TyanRoll.filter(date__gte=date(year, 1, 1), date__lte=date(year, 12, 31))
+            .group_by("discord_user_id")
+            .annotate(days=Count("date", distinct=True))
+            .values("discord_user_id", "days")
+        )
+        return {row["discord_user_id"]: row["days"] for row in rows}
+
     async def _read(self, year: int, month: int | None) -> MonthlySnapshot:
         filters = {"year": year}
         prefix = f"{year:04d}-"
@@ -57,10 +69,16 @@ class WrappedDataManager:
         # Перенос дневных записей тоже транзакционный: один и тот же день
         # не может попасть в обе половины этого снимка.
         user_parts: list[dict[int, UserTotals]] = []
+        user_months: set[int] = set()
+        months_by_user: dict[int, set[int]] = defaultdict(set)
         rows: list[MonthlyUserStats | DailyUserStats] = [*monthly, *daily]
         for row in rows:
             if row.messages < 0 or row.voice_seconds < 0:
                 raise ValueError("Отрицательный счётчик активности")
+            row_month = row.month if isinstance(row, MonthlyUserStats) else int(row.date[5:7])
+            user_months.add(row_month)
+            if row.messages or row.voice_seconds:
+                months_by_user[row.discord_user_id].add(row_month)
             user_parts.append(
                 {
                     row.discord_user_id: UserTotals(
@@ -86,8 +104,8 @@ class WrappedDataManager:
         return MonthlySnapshot(
             UserStatsDataManager.merge_totals(*user_parts),
             {uid: dict(values) for uid, values in games.items()},
-            frozenset(row.month for row in monthly)
-            | frozenset(int(row.date[5:7]) for row in daily),
+            frozenset(user_months),
             frozenset(row.month for row in monthly_games)
             | frozenset(int(row.date[5:7]) for row in daily_games),
+            active_months={uid: len(months) for uid, months in months_by_user.items()},
         )

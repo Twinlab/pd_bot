@@ -1,5 +1,8 @@
 """Вёрстка серверных и личных карточек Wrapped."""
 
+from functools import cache
+from pathlib import Path
+
 from PIL import Image, ImageDraw, ImageOps
 
 from .builder import PersonalWrapped, ServerWrapped
@@ -73,30 +76,34 @@ def _value(value: int, time: bool = False) -> str:
     return _duration(value) if time else _number(value)
 
 
+@cache
+def _new_year_background() -> Image.Image:
+    with Image.open(Path(__file__).parent / "assets" / "new-year.png") as image:
+        return image.convert("RGB")
+
+
 def _header(
     canvas: _Canvas,
     year: int,
     personal: bool = False,
     month: str | None = None,
 ) -> None:
-    canvas.draw.rectangle((0, 0, WIDTH, 309), fill=RED)
-    canvas.text(48, 32, "PD / WRAPPED", 410, 25, PAPER, True)
+    if month:
+        canvas.draw.rectangle((0, 0, WIDTH, 309), fill=RED)
+    else:
+        canvas.image.paste(_new_year_background(), (0, 0))
+    canvas.text(48, 32, "PD Room", 410, 25, PAPER, True)
+    if month:
+        canvas.text(39, 89, month.upper(), 1104, 125, PAPER, True, minimum=60)
+        canvas.text(48, 263, f"ИТОГИ СЕРВЕРА · {year}", 1104, 25, PAPER, True)
+        return
+
+    _center(canvas, 48, 89, str(year), 1104, 162, PAPER, True)
     if personal:
-        _center(canvas, 48, 89, str(year), 1104, 162, PAPER, True)
         _center(canvas, 48, 263, "ТВОЙ ГОД", 1104, 25, PAPER, True)
     else:
-        canvas.text(
-            39,
-            89,
-            month.upper() if month else str(year),
-            1104,
-            125 if month else 162,
-            PAPER,
-            True,
-            minimum=60,
-        )
-        subtitle = f"ИТОГИ СЕРВЕРА · {year}" if month else "ИТОГИ СЕРВЕРА"
-        canvas.text(48, 263, subtitle, 1104, 25, PAPER, True)
+        _center(canvas, 465, 361, "ИТОГИ", 270, 40, PAPER, True)
+        _center(canvas, 465, 416, "СЕРВЕРА", 270, 40, PAPER, True)
 
 
 type _Metrics = tuple[tuple[str, str, int, bool], ...]
@@ -194,7 +201,8 @@ def _server(
         ("games", "Игры", summary.total_game_seconds, True),
         ("users", "Активные участники", summary.active_users, False),
     )
-    top_y = 340 + _metrics_height(items, previous) + 36
+    metrics_y = 340 if monthly else _new_year_background().height + 20
+    top_y = metrics_y + _metrics_height(items, previous) + 36
     top_count = max(1, min(5, len(summary.top_messages)), min(5, len(summary.top_voice)))
     bottom_y = top_y + 72 + top_count * 78 + 48
     bottom_height = max(
@@ -202,7 +210,7 @@ def _server(
     )
     canvas = _Canvas(bottom_y + bottom_height + 28)
     _header(canvas, year, month=summary.period_label.rsplit(" ", 1)[0] if monthly else None)
-    _metrics(canvas, 340, items, previous)
+    _metrics(canvas, metrics_y, items, previous)
     _ranking(
         canvas,
         48,
@@ -262,13 +270,15 @@ def _personal(
         )
         if rank is not None
     ]
-    metrics_y = 630
+    metrics_y = 687 if summary.title else 630
     ranks_y = metrics_y + _metrics_height(items, previous) + 32
     games_y = ranks_y + (202 if ranks else 0)
     canvas = _Canvas(games_y + 72 + max(1, min(5, len(summary.top_games))) * 78 + 38)
     _header(canvas, year, personal=True)
     _avatar(canvas, 528, 342, 144, summary.user_id, name, avatars)
     _center(canvas, 48, 518, name, 1104, 67, PAPER, True)
+    if summary.title:
+        _center(canvas, 48, 599, summary.title, 1104, 48, RED, True)
     _metrics(canvas, metrics_y, items, previous)
     if ranks:
         _center(canvas, 48, ranks_y, "Твои места на сервере", 1104, 28, PAPER, True)

@@ -23,8 +23,10 @@ from utils.time_utils import MOSCOW_TZ, moscow_today, split_interval_by_local_da
 from utils.top_reactions_data_manager import TopReactionsDataManager
 from utils.user_stats_data_manager import UserStatsDataManager
 from utils.wrapped.builder import (
+    PersonalWrapped,
     ServerWrapped,
     WrappedScope,
+    build_personal_cards,
     build_personal_wrapped,
     build_server_wrapped,
 )
@@ -37,9 +39,14 @@ from utils.wrapped.delivery import (
 )
 from utils.wrapped.render import render_personal_card, render_server_card
 from utils.wrapped.voice import member_is_active
-from utils.wrapped_data_manager import WrappedDataManager
+from utils.wrapped_data_manager import MonthlySnapshot, WrappedDataManager
 
 logger = logging.getLogger("bot.cogs.user_stats")
+
+_PERSONAL_WRAPPED_GREETING = (
+    "здарова, вот твои персональные итоги года в pd room. "
+    "спасибо что ты с нами и будь счастлив в новом году!"
+)
 
 
 class UserStatsTracker(commands.Cog):
@@ -452,7 +459,10 @@ class UserStatsTracker(commands.Cog):
                         url=summary.message_url,
                     )
                 )
-            return PreparedWrapped(png, "🎉 Серверный Wrapped", view if view.children else None)
+            caption = (
+                "🎉 Итоги месяца в PD Room" if scope == "monthly" else "🎉 Итоги года в PD Room"
+            )
+            return PreparedWrapped(png, caption, view if view.children else None)
 
         if self.bot.user is None:
             raise RuntimeError("Discord ещё не предоставил пользователя бота")
@@ -472,7 +482,10 @@ class UserStatsTracker(commands.Cog):
             raise RuntimeError("Discord ещё не предоставил пользователя бота")
         cfg = get_settings().user_stats
 
+        snapshot: MonthlySnapshot | None = None
+
         async def discover() -> list[int]:
+            nonlocal snapshot
             snapshot = await WrappedDataManager().get_year(year)
             return [
                 uid
@@ -481,9 +494,16 @@ class UserStatsTracker(commands.Cog):
             ]
 
         active_ids = await self.wrapped_delivery.personal_recipients(year, discover)
-        if active_ids is None:
+        if not active_ids:
             return
 
+        # При возобновлении уже доставленные карточки тоже участвуют в расчёте редкости.
+        member_ids = {
+            uid
+            for uid in active_ids
+            if (member := guild.get_member(uid)) is not None and not member.bot
+        }
+        cards: dict[int, PersonalWrapped] | None = None
         sent = 0
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
             for user_id in active_ids:
@@ -495,21 +515,24 @@ class UserStatsTracker(commands.Cog):
                     return await member.create_dm()
 
                 async def prepare(uid: int = user_id) -> PreparedWrapped:
+                    nonlocal cards
                     member = guild.get_member(uid)
-                    if member is None or member.bot:
+                    if member is None or member.bot or uid not in member_ids:
                         raise RecipientUnavailable()
-                    personal = await build_personal_wrapped(
-                        user_id=uid,
-                        year=year,
-                        reactions_mgr=self.reactions_manager,
-                        footnote=self._footnote(),
-                        data_since=cfg.data_since,
-                    )
+                    if cards is None:
+                        cards = await build_personal_cards(
+                            year=year,
+                            reactions_mgr=self.reactions_manager,
+                            member_ids=member_ids,
+                            snapshot=snapshot,
+                            footnote=self._footnote(),
+                            data_since=cfg.data_since,
+                        )
                     avatar = await self._fetch_avatar(member, session=session)
                     png = await asyncio.to_thread(
-                        render_personal_card, personal, member.display_name, avatar
+                        render_personal_card, cards[uid], member.display_name, avatar
                     )
-                    return PreparedWrapped(png, "Твой персональный итог года на сервере!")
+                    return PreparedWrapped(png, _PERSONAL_WRAPPED_GREETING)
 
                 try:
                     result = await self.wrapped_delivery.deliver(
@@ -549,6 +572,7 @@ class UserStatsTracker(commands.Cog):
 
         personal = await build_personal_wrapped(
             user_id=target.id,
+            member_ids={m.id for m in ctx.guild.members if not m.bot} if ctx.guild else None,
             year=target_year,
             reactions_mgr=self.reactions_manager,
             footnote=self._footnote(),
