@@ -546,6 +546,14 @@ class PartyCog(commands.Cog):
         image: discord.Attachment | None = None,
     ) -> None:
         """Открывает модалку сбора пати (Modal v2)."""
+        await self.open_setup(interaction, image)
+
+    async def open_setup(
+        self,
+        interaction: discord.Interaction,
+        image: discord.Attachment | None = None,
+    ) -> None:
+        """Проверяет доступ к сбору до показа формы из команды или меню."""
         if not self._loaded or self._stopping or self._state_error:
             await safe_send_error(
                 interaction, "Сборы пока недоступны. Попробуй после восстановления бота."

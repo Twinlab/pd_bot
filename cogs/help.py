@@ -7,13 +7,21 @@ import logging
 import time
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-from utils.error_handler import get_incident_error_message, new_incident_id
+from utils.error_handler import get_incident_error_message, new_incident_id, safe_send_error
+from utils.music import MusicPlayer, QueueLayoutView
+from utils.profile import ProfilePeriod
+from utils.room import open_parties, panel_url, start_party
+
+if TYPE_CHECKING:
+    from cogs.profile import ProfileCog
+    from cogs.role_reaction import RoleReactionCog
+    from cogs.who import WhoCog
 
 logger = logging.getLogger("bot.cogs.help")
 
@@ -40,6 +48,7 @@ _CATEGORY_BY_COG = {
     "CsLastMatchCog": "Counter-Strike 2",
     "MusicCog": "Музыка",
     "PartyCog": "Сборы",
+    "WhoCog": "Сборы",
     "FunCog": "Развлечения",
     "AnimeCog": "Развлечения",
     "RoleReactionCog": "Сервер и роли",
@@ -59,6 +68,7 @@ _CATEGORY_BY_COMMAND = {
     "csunlink": "Counter-Strike 2",
     "cslinks": "Counter-Strike 2",
     "party": "Сборы",
+    "who": "Сборы",
     "party_cancel": "Сборы",
     "party_block": "Администрирование",
     "party_unblock": "Администрирование",
@@ -198,6 +208,9 @@ def build_help_catalog(
         entries = grouped.get(category)
         if entries:
             catalog[category] = tuple(sorted(entries, key=lambda entry: entry.name))
+    server = catalog.get("Сервер и роли")
+    if server and all(entry.name == "twitch_list" for entry in server):
+        catalog["Стримы"] = catalog.pop("Сервер и роли")
     return catalog
 
 
@@ -230,7 +243,7 @@ class HelpCategorySelect(discord.ui.Select["HelpView"]):
 
     def __init__(self, catalog: HelpCatalog, selected: str | None) -> None:
         super().__init__(
-            placeholder="Раздел справки",
+            placeholder="Все команды по разделам",
             min_values=1,
             max_values=1,
             options=[
@@ -274,12 +287,149 @@ class HelpSectionButton(discord.ui.Button["HelpView"]):
         await self.view.select_category(interaction, self.category)
 
 
+class _Shortcut(discord.ui.Button["HelpView"]):
+    def __init__(self, label: str, action: str, *, primary: bool = False) -> None:
+        super().__init__(
+            label=label,
+            style=discord.ButtonStyle.primary if primary else discord.ButtonStyle.secondary,
+        )
+        self.action = action
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        """Каждый переход открывает личную панель, не меняя исходную справку."""
+        member = interaction.user
+        if not isinstance(member, discord.Member):
+            await safe_send_error(interaction, "Открой меню на сервере.")
+            return
+        bot = cast(commands.Bot, interaction.client)
+        if self.action == "party":
+            await start_party(interaction)
+            return
+        if self.action == "who":
+            who = cast("WhoCog | None", bot.get_cog("WhoCog"))
+            if who is not None:
+                await who.open_view(interaction)
+                return
+        if self.action in {"profile", "accounts"}:
+            profile = cast("ProfileCog | None", bot.get_cog("ProfileCog"))
+            if profile is not None:
+                await profile.send_from_interaction(
+                    interaction,
+                    member,
+                    ProfilePeriod.current_month(),
+                    ephemeral=True,
+                    accounts=self.action == "accounts",
+                )
+                return
+        if self.action == "queue":
+            player = member.guild.voice_client
+            if (
+                not isinstance(player, MusicPlayer)
+                or player.channel is None
+                or not player.channel.permissions_for(member).view_channel
+                or (player.current is None and not player.queue)
+            ):
+                await safe_send_error(interaction, "Очередь пуста. Добавь трек через /play.")
+                return
+            queue = QueueLayoutView(player, page_size=bot.settings.music.lavalink.queue_page_size)
+            await interaction.response.send_message(
+                view=queue, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+            )
+            queue.message = await interaction.original_response()
+            return
+        await safe_send_error(interaction, "Раздел пока недоступен. Открой /help заново.")
+
+
+def _home(
+    container: discord.ui.Container, catalog: HelpCatalog, member: discord.Member, bot: commands.Bot
+) -> None:
+    entries = {entry.name: entry for group in catalog.values() for entry in group}
+
+    def command(name: str) -> str:
+        entry = entries.get(name)
+        return f"</{name}:{entry.command_id}>" if entry and entry.command_id else f"`/{name}`"
+
+    group: discord.ui.ActionRow = discord.ui.ActionRow()
+    if "who" in entries:
+        group.add_item(_Shortcut("Кто играет?", "who", primary=True))
+    if "party" in entries:
+        parties = open_parties(bot, member)
+        text = "Открытых сборов пока нет. Соберём своих?"
+        if parties:
+            text = "**Сейчас собирают**\n" + "\n".join(parties[:3])
+            if len(parties) > 3:
+                text += f"\nЕщё {len(parties) - 3} · все сборы в {command('who')}"
+        container.add_item(discord.ui.TextDisplay(text))
+        group.add_item(_Shortcut("Создать сбор", "party"))
+    if group.children:
+        container.add_item(group)
+    roles = cast("RoleReactionCog | None", bot.get_cog("RoleReactionCog"))
+    info = roles.message_cache.get(member.guild.id) if roles else None
+    url = panel_url(member, *info) if info else None
+    if url:
+        container.add_item(
+            discord.ui.Section(
+                "**Игровые роли**\nВыбери игры, по которым тебя звать в пати.",
+                accessory=discord.ui.Button(label="Выбрать роли", url=url),
+            )
+        )
+    if "profile" in entries:
+        container.add_item(
+            discord.ui.TextDisplay(
+                f"**Профиль и матчи**\nКнопки ниже — только для тебя. {command('profile')} покажет профиль в чате."
+            )
+        )
+        container.add_item(
+            discord.ui.ActionRow(
+                _Shortcut("Мой профиль", "profile"), _Shortcut("Аккаунты", "accounts")
+            )
+        )
+    if "play" in entries:
+        container.add_item(
+            discord.ui.TextDisplay(
+                f"**Музыка**\nЗайди в войс и добавь трек через {command('play')}. Панель — {command('nowplaying')}."
+            )
+        )
+        music: discord.ui.ActionRow = discord.ui.ActionRow()
+        player = member.guild.voice_client
+        if (
+            isinstance(player, MusicPlayer)
+            and player.now_playing_message
+            and player.channel is not None
+            and player.channel.permissions_for(member).view_channel
+        ):
+            message = player.now_playing_message
+            link = panel_url(member, message.channel.id, message.id)
+            if link:
+                music.add_item(discord.ui.Button(label="Открыть плеер", url=link))
+        if "queue" in entries:
+            music.add_item(_Shortcut("Очередь", "queue"))
+        music.add_item(HelpSectionButton("Управление", "Музыка"))
+        container.add_item(music)
+    if "Развлечения" in catalog:
+        container.add_item(
+            discord.ui.Section(
+                f"**Развлечения**\nКарточка дня — {command('tyan')} · цитаты — {command('quote')}",
+                accessory=HelpSectionButton("Развлечения", "Развлечения"),
+            )
+        )
+
+
 class HelpView(discord.ui.LayoutView):
     """Личная CV2-справка: сценарии, каталог и закрытие истёкшего меню."""
 
-    def __init__(self, *, owner_id: int, catalog: HelpCatalog) -> None:
+    def __init__(
+        self,
+        *,
+        owner_id: int,
+        catalog: HelpCatalog,
+        member: discord.Member | None = None,
+        bot: commands.Bot | None = None,
+    ) -> None:
         super().__init__(timeout=300)
         self.owner_id = owner_id
+        self.member = member
+        self.bot = bot
         self.catalog = catalog
         self.category: str | None = None
         self.page = 0
@@ -295,22 +445,17 @@ class HelpView(discord.ui.LayoutView):
             accent_colour=discord.Colour.blurple()
         )
         if self.category is None:
-            container.add_item(discord.ui.TextDisplay("## PD Bot · Чем займёмся?"))
-            container.add_item(
-                discord.ui.TextDisplay("Открой раздел или выбери категорию в меню ниже.")
-            )
-            for label, category, description in _SCENARIOS:
-                if category not in self.catalog:
-                    continue
-                text = f"**{label}**\n{description}"
-                if self._expired:
-                    container.add_item(discord.ui.TextDisplay(text))
-                else:
-                    container.add_item(
-                        discord.ui.Section(
-                            text, accessory=HelpSectionButton("Открыть раздел", category)
+            container.add_item(discord.ui.TextDisplay("## PD Room · Чем займёмся?"))
+            if not self._expired and self.member is not None and self.bot is not None:
+                _home(container, self.catalog, self.member, self.bot)
+            elif not self._expired:
+                for label, category, description in _SCENARIOS:
+                    if category in self.catalog:
+                        container.add_item(
+                            discord.ui.Section(
+                                description, accessory=HelpSectionButton(label, category)
+                            )
                         )
-                    )
         else:
             container.add_item(discord.ui.TextDisplay(f"## Справка · {self.category}"))
             if hint := _CATEGORY_HINTS.get(self.category):
@@ -324,7 +469,8 @@ class HelpView(discord.ui.LayoutView):
                     navigation.add_item(HelpPageButton(-1, disabled=self.page == 0))
                     navigation.add_item(HelpPageButton(1, disabled=self.page >= page_count - 1))
                 container.add_item(navigation)
-        container.add_item(discord.ui.Separator())
+        if self.category is not None:
+            container.add_item(discord.ui.Separator())
         if self._expired:
             container.add_item(
                 discord.ui.TextDisplay("Меню закрыто. Открой новую справку командой `/help`.")
@@ -358,6 +504,8 @@ class HelpView(discord.ui.LayoutView):
             return
         await interaction.response.defer()
         async with self._lock:
+            if isinstance(interaction.user, discord.Member):
+                self.member = interaction.user
             self.category = category
             self.page = 0
             self._render()
@@ -474,7 +622,12 @@ class HelpCog(commands.Cog):
                 ephemeral=True,
             )
             return
-        view = HelpView(owner_id=interaction.user.id, catalog=catalog)
+        view = HelpView(
+            owner_id=interaction.user.id,
+            catalog=catalog,
+            bot=self.bot,
+            member=interaction.user if isinstance(interaction.user, discord.Member) else None,
+        )
         view.message = await interaction.followup.send(
             view=view,
             ephemeral=True,

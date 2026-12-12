@@ -237,7 +237,7 @@ async def test_home_has_four_scenarios_and_live_category_menu() -> None:
     ]
     assert len(sections) == 4
     assert {section.category for section in sections} == set(catalog)
-    assert all(section.label == "Открыть раздел" for section in sections)
+    assert len({section.label for section in sections}) == 4
     assert view.content_length() <= 4000
     assert view.to_components()[0]["type"] == discord.ComponentType.container.value
 

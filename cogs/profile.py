@@ -132,15 +132,21 @@ class ProfileCog(commands.Cog):
         period: ProfilePeriod,
         *,
         ephemeral: bool,
+        accounts: bool = False,
     ) -> None:
-        """Отправляет профиль с выбранной видимостью."""
-        await interaction.response.defer(ephemeral=ephemeral)
+        """Отправляет профиль с выбранной видимостью и начальной вкладкой."""
+        if interaction.type == discord.InteractionType.component:
+            await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+        else:
+            await interaction.response.defer(ephemeral=ephemeral)
         view = await self.build_view(
             target=target,
             period=period,
             viewer_id=interaction.user.id,
             public=not ephemeral,
         )
+        if accounts:
+            await view.refresh_accounts()
         message = await interaction.followup.send(
             view=view,
             ephemeral=ephemeral,

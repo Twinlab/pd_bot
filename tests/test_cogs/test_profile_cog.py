@@ -143,3 +143,23 @@ async def test_setup_adds_profile_cog(mock_bot) -> None:
 
     added = mock_bot.add_cog.await_args.args[0]
     assert isinstance(added, commands.Cog)
+
+
+async def test_menu_opens_private_accounts_without_replacing_help(profile_cog, mock_interaction):
+    from utils.profile import ProfilePeriod
+
+    mock_interaction.type = discord.InteractionType.component
+    view = MagicMock(message=None, refresh_accounts=AsyncMock())
+    profile_cog.build_view = AsyncMock(return_value=view)
+    await profile_cog.send_from_interaction(
+        mock_interaction,
+        mock_interaction.user,
+        ProfilePeriod.current_month(),
+        ephemeral=True,
+        accounts=True,
+    )
+    mock_interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+    assert profile_cog.build_view.await_args.kwargs["public"] is False
+    view.refresh_accounts.assert_awaited_once_with()
+    mock_interaction.followup.send.assert_awaited_once_with(view=view, ephemeral=True, wait=True)
+    assert view.message is mock_interaction.followup.send.return_value
