@@ -140,7 +140,9 @@ class FunCog(commands.Cog):
         """
         await show_sniped_message(ctx)
 
-    @commands.hybrid_command(description="Показывает размер пениса")
+    @commands.hybrid_command(
+        description="Измеритель пениса. Бот ведёт шуточную статистику замеров."
+    )
     @discord.app_commands.describe(mentioned_user="Чей размер измерить (по умолчанию — твой)")
     @command_error_handler
     async def penis(

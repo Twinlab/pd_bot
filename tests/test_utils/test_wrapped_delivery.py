@@ -197,10 +197,10 @@ async def test_receipt_write_crash_recovers_without_second_message(tmp_path, cha
     service = coordinator(tmp_path)
     original_write = json_state.write_atomic
 
-    def fail_receipt(path, journal):
+    def fail_receipt(path, journal, *, indent):
         if any(record.status == "sent" for record in journal.deliveries.values()):
             raise OSError("disk full")
-        original_write(path, journal)
+        original_write(path, journal, indent=indent)
 
     with patch.object(json_state, "write_atomic", side_effect=fail_receipt):
         with pytest.raises(OSError):

@@ -21,9 +21,9 @@ def write_atomic(path: Path, state: BaseModel, *, indent: int | None = 2) -> Non
     os.replace(temporary, path)
 
 
-async def save_snapshot(path: Path, state: BaseModel) -> None:
+async def save_snapshot(path: Path, state: BaseModel, *, indent: int | None = 2) -> None:
     """Дожидается записи в потоке перед освобождением блокировки даже при отмене."""
-    write = asyncio.create_task(asyncio.to_thread(write_atomic, path, state))
+    write = asyncio.create_task(asyncio.to_thread(write_atomic, path, state, indent=indent))
     try:
         await asyncio.shield(write)
     except asyncio.CancelledError:

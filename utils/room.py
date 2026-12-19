@@ -14,6 +14,20 @@ if TYPE_CHECKING:
     from cogs.party import PartyCog
 
 
+def public_voice(channel: discord.VoiceChannel, guild: discord.Guild) -> bool:
+    """Проверяет доступность войса для публичной карточки независимо от прав автора."""
+    access = channel.permissions_for(guild.default_role)
+    return (
+        channel != guild.afk_channel
+        and access.view_channel
+        and access.connect
+        and not any(
+            rule.view_channel is False or rule.connect is False
+            for rule in channel.overwrites.values()
+        )
+    )
+
+
 def plain_label(text: str, limit: int = 48) -> str:
     """Нейтрализует разметку, ссылки и упоминания в короткой подписи."""
     text = " ".join(text.split()).translate(str.maketrans("@<>:", "＠＜＞꞉"))

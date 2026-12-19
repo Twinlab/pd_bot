@@ -237,11 +237,11 @@ async def test_cancellation_waits_for_atomic_writer_before_propagating(
     loop = asyncio.get_running_loop()
     original_write = json_state.write_atomic
 
-    def blocked_write(path: Path, value: PartySnapshot) -> None:
+    def blocked_write(path: Path, value: PartySnapshot, *, indent: int | None) -> None:
         loop.call_soon_threadsafe(entered.set)
         if not release.wait(timeout=5):
             raise TimeoutError("test did not release writer")
-        original_write(path, value)
+        original_write(path, value, indent=indent)
 
     monkeypatch.setattr(json_state, "write_atomic", blocked_write)
     job = asyncio.create_task(store.save(snapshot))

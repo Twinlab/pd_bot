@@ -14,24 +14,10 @@ from discord.ext import commands
 
 from utils.activity.helpers import is_application
 from utils.error_handler import command_error_handler, safe_send_error
-from utils.room import open_parties, plain_label, start_party
+from utils.room import open_parties, plain_label, public_voice, start_party
 from utils.time_utils import MOSCOW_TZ
 
 logger = logging.getLogger("bot.cogs.who")
-
-
-def _public_voice(channel: discord.VoiceChannel, guild: discord.Guild) -> bool:
-    # У нажавшего «Обновить» могут быть права администратора.
-    access = channel.permissions_for(guild.default_role)
-    return (
-        channel != guild.afk_channel
-        and access.view_channel
-        and access.connect
-        and not any(
-            rule.view_channel is False or rule.connect is False
-            for rule in channel.overwrites.values()
-        )
-    )
 
 
 def _roster(title: str, names: list[str]) -> list[str]:
@@ -67,7 +53,7 @@ def _lines(guild: discord.Guild, parties: list[str]) -> list[str]:
         lines.extend(_roster(f"🎮 **{plain_label(game)}**{count}", names))
 
     for channel in guild.voice_channels:
-        if not _public_voice(channel, guild):
+        if not public_voice(channel, guild):
             continue
         people = [plain_label(m.display_name, 32) for m in channel.members if not is_application(m)]
         if people:

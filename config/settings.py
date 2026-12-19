@@ -264,7 +264,13 @@ class PenisConfig(BaseModel):
         length_buckets: Корзины длины с весами; длина выбирается взвешенно по
             корзинам, затем равномерно внутри выбранной корзины
         nuance_chance: Шанс (0.0-1.0) добавить шуточную строку-нюанс к обычной выдаче
-        nuance_text: Текст строки-нюанса
+        nuance_text: Классический вариант нюанса.
+        cheek_text: Второй вариант с тем же весом.
+        delayed_chance: Доля нюансов, добавляемых после отправки.
+        group_cooldown: Интервал между замерами одного войса в секундах.
+        mutation_percent: Процент визуальных мутаций.
+        missing_percent: Процент случайных отказов измерителя.
+        anomaly_percent: Процент редких аномалий.
         not_found_user_ids: ID пользователей, для которых вместо измерения шлётся
             шуточное сообщение об ошибке
         not_found_text: Текст шуточного сообщения об "ошибке"
@@ -276,10 +282,27 @@ class PenisConfig(BaseModel):
         PenisLengthBucket(min_length=20, max_length=25, weight=20.0),
         PenisLengthBucket(min_length=26, max_length=30, weight=5.0),
     ]
-    nuance_chance: float = 0.10
+    nuance_chance: float = Field(default=0.10, ge=0, le=1)
+    cheek_text: str = "...но есть нюанс, это у тебя за щекой"
+    delayed_chance: float = Field(default=0.20, ge=0, le=1)
+    group_cooldown: int = Field(default=30, ge=0)
+    mutation_percent: int = Field(default=7, ge=0, le=100)
+    missing_percent: int = Field(default=2, ge=0, le=100)
+    anomaly_percent: int = Field(default=1, ge=0, le=100)
     nuance_text: str = "...но есть нюанс, это у тебя в жопе"
     not_found_user_ids: list[int] = []
     not_found_text: str = "ошибка, пенис не найден"
+
+    @model_validator(mode="after")
+    def validate_measurements(self) -> "PenisConfig":
+        """Проверяет диапазон гистограммы и суммарный шанс событий."""
+        if self.mutation_percent + self.missing_percent + self.anomaly_percent > 100:
+            raise ValueError("Суммарная вероятность событий /penis превышает 100%")
+        if not self.length_buckets or any(
+            not 0 <= bucket.min_length <= bucket.max_length <= 30 for bucket in self.length_buckets
+        ):
+            raise ValueError("Размеры /penis должны быть в пределах 0–30 см")
+        return self
 
 
 class DeathbattleDamageConfig(BaseModel):
