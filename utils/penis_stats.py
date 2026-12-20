@@ -22,6 +22,8 @@ class Roll:
     length: int | None
     kind: str = "normal"
     nuance: str | None = None
+    events: tuple[str, ...] = ()
+    before_cut: int | None = None
 
 
 def group_winners(rolls: dict[int, Roll]) -> set[int]:
@@ -73,6 +75,8 @@ class _Counters(BaseModel):
         self.records[name] = max(count, self.records.get(name, 0))
 
     def measure(self, roll: Roll) -> None:
+        for event in roll.events:
+            self.event(event)
         if roll.kind != "normal":
             self.event(roll.kind)
         if roll.nuance:
@@ -136,6 +140,8 @@ class PenisStats:
                     for uid, roll in rolls.items():
                         person = data.user(uid)
                         person.group_rounds += 1
+                        if "shared" in roll.events:
+                            person.event("shared")
                         data.group_cm += roll.length or 0
                         if uid in winners:
                             person.group_wins += 1

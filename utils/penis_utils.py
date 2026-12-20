@@ -5,6 +5,9 @@ import logging
 import math
 import random
 import time
+from copy import deepcopy
+from dataclasses import replace
+from weakref import WeakValueDictionary
 
 import discord
 from discord.ext import commands
@@ -12,6 +15,7 @@ from discord.ext import commands
 from config.settings import PenisConfig, PenisLengthBucket
 from utils.activity.helpers import is_application
 from utils.error_handler import safe_send_error
+from utils.penis_events import Player, Room
 from utils.penis_stats import PenisStats, Roll, group_winners
 from utils.room import plain_label, public_voice
 
@@ -33,40 +37,30 @@ def _pick_length(buckets: list[PenisLengthBucket]) -> int:
     return random.randint(bucket.min_length, bucket.max_length)
 
 
-def _build_description(
-    *,
-    user: discord.abc.User,
-    is_self: bool,
-    representation: str,
-    nuance_text: str | None,
-) -> str:
-    """Собирает текст карточки, опционально дописывая «нюанс» с новой строки."""
-    if is_self:
-        base = f"{user.mention}, твой пенис\n{representation}"
-    else:
-        base = f"Пенис {user.mention}\n{representation}"
-    if nuance_text:
-        return f"{base}\n{nuance_text}"
-    return base
+def _result(mention: str, label: str, art: str, note: str | None = None) -> str:
+    drawing = f"```\n{art}\n```" if "\n" in art else f"`{art}`"
+    text = f"{mention}　**{label}**\n{drawing}"
+    return f"{text}\n{note}" if note else text
 
 
 def build_penis_card(
-    *, description: str, length: int | None, label: str | None = None
+    *, mention: str, art: str, length: int | None, label: str | None = None, note: str | None = None
 ) -> discord.ui.LayoutView:
-    """Собирает карточку с описанием и длиной в сантиметрах."""
+    """Собирает компактную карточку с размером рядом с именем."""
     container: discord.ui.Container = discord.ui.Container(
         accent_colour=_color_for_length(length) if length is not None else discord.Color.gold()
     )
-    container.add_item(discord.ui.TextDisplay("## Измеритель пениса"))
-    container.add_item(discord.ui.TextDisplay(description))
-    label = label or f"{length} см"
-    container.add_item(discord.ui.TextDisplay(f"-# Длина: {label}"))
-    view: discord.ui.LayoutView = discord.ui.LayoutView(timeout=None)
+    container.add_item(discord.ui.TextDisplay(_result(mention, label or f"{length} см", art, note)))
+    view = discord.ui.LayoutView(timeout=None)
     view.add_item(container)
     return view
 
 
 _stats = PenisStats()
+_rng = random.Random()
+_players: dict[int, Player] = {}
+_rooms: dict[int, Room] = {}
+_locks: WeakValueDictionary[tuple[str, int], asyncio.Lock] = WeakValueDictionary()
 _group_until: dict[int, float] = {}
 
 
@@ -89,8 +83,8 @@ def _roll(cfg: PenisConfig, uid: int, *, group: bool = False) -> Roll:
     event -= cfg.missing_percent
     if not group and event < cfg.anomaly_percent:
         kind = random.choices(
-            ["vertical", "meter", "biblical", "micro", "infinity", "overflow"],
-            weights=[69, 10, 5, 10, 5, 1],
+            ["vertical", "meter", "micro", "infinity", "overflow"],
+            weights=[74, 10, 10, 5, 1],
             k=1,
         )[0]
         return Roll(None, kind)
@@ -141,10 +135,6 @@ _ANOMALIES = {
         " ███ ║                ╠═╝\n█   █╚════════════════╝\n█   █\n ███",
         "100 см",
     ),
-    "biblical": (
-        "      D\n  D   ║   D\n   ╲  ║  ╱\nD═════8═════D\n   ╱  ║  ╲\n  D   ║   D\n      D",
-        "неизмерима",
-    ),
     "micro": ("·", "0,000001 см"),
     "infinity": ("8=====================...", "∞ см"),
     "overflow": ("8▓▒░██▓▒░▓██▒░▓█▓░▒█D", "−2 147 483 648 см"),
@@ -152,27 +142,33 @@ _ANOMALIES = {
 
 
 def _card(
-    ctx: commands.Context,
     user: discord.abc.User,
     roll: Roll,
     cfg: PenisConfig,
     *,
     hide: bool = False,
+    note: str | None = None,
+    attempts: int = 0,
+    final: bool = False,
 ) -> discord.ui.LayoutView:
-    if roll.length is None:
+    if roll.before_cut is not None:
+        if final:
+            art, label = "8========", "8 см"
+        else:
+            art, label = _shape(roll.before_cut, "normal"), f"{roll.before_cut} см"
+    elif roll.length is None:
         art, label = _ANOMALIES[roll.kind]
     else:
         art = _shape(roll.length, roll.kind)
         label = f"{roll.length} см"
-    if roll.kind != "normal":
-        art = f"```\n{art}\n```"
-    nuance = None
-    if roll.nuance and not hide:
-        nuance = cfg.cheek_text if roll.nuance == "cheek" else cfg.nuance_text
-    description = _build_description(
-        user=user, is_self=user == ctx.author, representation=art, nuance_text=nuance
+    if not note and roll.nuance and not hide:
+        note = cfg.cheek_text if roll.nuance == "cheek" else cfg.nuance_text
+    if attempts >= 5:
+        counter = f"-# попытка №{attempts}"
+        note = f"{note}\n{counter}" if note else counter
+    return build_penis_card(
+        mention=user.mention, art=art, length=roll.length, label=label, note=note
     )
-    return build_penis_card(description=description, length=roll.length, label=label)
 
 
 async def _ping(ctx: commands.Context, user: discord.abc.User) -> None:
@@ -183,8 +179,10 @@ async def _ping(ctx: commands.Context, user: discord.abc.User) -> None:
     ms = round(latency * 1000)
     n = round(ms / 10)
     art = _shape(n, "normal") if n <= 30 else "8" + "=" * 30 + "…D"
-    label = f"{ms / 10:.1f}".replace(".", ",") + f" см · Пинг: {ms} мс"
-    view = build_penis_card(description=f"Пенис {user.mention}\n{art}", length=n, label=label)
+    label = f"{ms / 10:.1f}".replace(".", ",") + " см"
+    view = build_penis_card(
+        mention=user.mention, art=art, length=n, label=label, note=f"-# Пинг: {ms} мс"
+    )
     await ctx.send(view=view, allowed_mentions=discord.AllowedMentions.none())
     if ctx.guild is not None:
         await _stats.record(ctx.author.id, {})
@@ -205,10 +203,10 @@ def _group_cards(
             rows.append(f"<@{uid}> — не обнаружен")
             continue
         medal = "🥇 " if uid in winners else ""
-        row = f"{medal}<@{uid}> · {r.length} см · `{_shape(r.length, 'normal')}`"
+        note = None
         if r.nuance:
-            row += "\n" + (cfg.cheek_text if r.nuance == "cheek" else cfg.nuance_text)
-        rows.append(row)
+            note = cfg.cheek_text if r.nuance == "cheek" else cfg.nuance_text
+        rows.append(_result(f"{medal}<@{uid}>", f"{r.length} см", _shape(r.length, "normal"), note))
     if valid:
         avg = f"{sum(valid) / len(valid):.1f}".removesuffix(".0").replace(".", ",")
         footer = f"Средний: {avg} см · Суммарный: {sum(valid)} см"
@@ -223,7 +221,7 @@ def _group_cards(
     views = []
     for i, body in enumerate(pages, 1):
         box: discord.ui.Container = discord.ui.Container(accent_colour=discord.Color.blurple())
-        box.add_item(discord.ui.TextDisplay(f"## Измеритель пениса\n🔊 {plain_label(name)}"))
+        box.add_item(discord.ui.TextDisplay(f"🔊 **{plain_label(name)}** · {len(rolls)} чел."))
         box.add_item(discord.ui.TextDisplay(body.rstrip()))
         if i == len(pages):
             box.add_item(discord.ui.TextDisplay(f"-# {footer}"))
@@ -249,6 +247,15 @@ async def _group(ctx: commands.Context, channel: discord.VoiceChannel, cfg: Peni
     if not rolls:
         await safe_send_error(ctx, "В этом войсе некого измерять.")
         return
+    _prune(now)
+    shared = len(rolls) > 1 and _rng.random() < cfg.collective_chance
+    size = _pick_length(cfg.length_buckets) if shared else None
+    for uid, result in rolls.items():
+        state = _players.get(uid)
+        if state and state.until > now:
+            rolls[uid] = state.apply(result, now, _rng)
+        elif size is not None and result.length is not None:
+            rolls[uid] = Roll(size, events=("shared",))
     deadline = now + cfg.group_cooldown
     _group_until[channel.id] = deadline
     sent = False
@@ -260,6 +267,138 @@ async def _group(ctx: commands.Context, channel: discord.VoiceChannel, cfg: Peni
         if not sent and _group_until.get(channel.id) == deadline:
             _group_until.pop(channel.id, None)
     await _stats.record(ctx.author.id, rolls, group=True)
+
+
+def _prune(now: float) -> None:
+    for cid, room in list(_rooms.items()):
+        room.expire(now)
+        if not room.links and not room.chain:
+            del _rooms[cid]
+    for uid, player in list(_players.items()):
+        keep_until = max(player.until, player.immunity, (player.last or 0) + 1800)
+        if player.effect == "dry":
+            keep_until = max(keep_until, player.until + 86400)
+        if now >= keep_until:
+            del _players[uid]
+
+
+async def _linked_note(
+    ctx: commands.Context, uid: int, roll: Roll, room: Room
+) -> tuple[str, str] | None:
+    if roll.length is None or roll.events or roll.kind in {"cut", "regrown", "shrinking"}:
+        return None
+    source = room.links.pop(roll.length, None)
+    if source is None:
+        return None
+    # Из удалённой карточки не восстанавливаем даже подпись.
+    if ctx.interaction:
+        await ctx.defer()
+    try:
+        original = await ctx.channel.fetch_message(source.message)
+    except discord.HTTPException:
+        return None
+    if uid == source.uid:
+        label = "достал"
+    elif source.kind == "cheek":
+        label = "ты знаешь у кого он за щекой"
+    else:
+        label = "ты знаешь в чьей он жопе"
+    return f"-# [{label}]({original.jump_url})", "retrieved" if uid == source.uid else "linked"
+
+
+def _event_note(roll: Roll, author: int) -> str | None:
+    if "finish_cheek" in roll.events:
+        return "ты раздал всем в рот"
+    if "finish_back" in roll.events:
+        return "ты раздал всем в жопу"
+    if "return" in roll.events:
+        where = "за щекой" if roll.nuance == "cheek" else "в жопе"
+        return f"...но есть нюанс, это у <@{author}> {where}"
+    if roll.kind == "regrown":
+        return "-# отрос"
+    return None
+
+
+async def _single(ctx: commands.Context, user: discord.abc.User, cfg: PenisConfig) -> None:
+    uid = user.id
+    own = uid == ctx.author.id
+    cid = ctx.channel.id
+    # Фиксируем изменения только после отправки. Два параллельных замера
+    # не могут завершить одну цепочку или использовать одну ссылку дважды.
+    async with (
+        _locks.setdefault(("room", cid), asyncio.Lock()),
+        _locks.setdefault(("user", uid), asyncio.Lock()),
+    ):
+        now = time.monotonic()
+        _prune(now)
+        room = deepcopy(_rooms.get(cid, Room()))
+        player = deepcopy(_players.get(uid, Player()))
+        base = _roll(cfg, uid)
+        roll = player.own(base, now, cfg, _rng) if own else player.apply(base, now, _rng)
+        if own and not player.effect and roll.kind != "regrown":
+            roll = room.infect(uid, roll)
+        elif not own and roll.nuance and not player.effect and _rng.random() < cfg.return_chance:
+            roll = replace(roll, events=("return",))
+
+        note = _event_note(roll, ctx.author.id)
+        if own and note is None and not player.effect:
+            linked = await _linked_note(ctx, uid, roll, room)
+            if linked:
+                note, event = linked
+                roll = replace(roll, nuance=None, events=(event,))
+        attempts = player.attempts if own else 0
+        delay = bool(roll.nuance and note is None and random.random() < cfg.delayed_chance)
+        message = None
+        if roll.kind in {"forced", "missing", "dry"}:
+            await ctx.send(cfg.not_found_text)
+        elif roll.kind == "dried":
+            phrase = "а где" if "vanish" in roll.events else "у тебя хуй отсох"
+            if "overload" in roll.events:
+                phrase = "не выдержал нагрузки"
+            await ctx.send(
+                f"{user.mention}, {phrase}", allowed_mentions=discord.AllowedMentions.none()
+            )
+        else:
+            view = _card(user, roll, cfg, hide=delay, note=note, attempts=attempts)
+            message = await ctx.send(view=view, allowed_mentions=discord.AllowedMentions.none())
+        if own and roll.kind != "forced":
+            _players[uid] = player
+        if roll.nuance and note is None and not delay and message is not None:
+            room.remember(
+                uid, roll, message.id, time.monotonic(), cfg, _rng, natural=not player.effect
+            )
+        _rooms[cid] = room
+    if ctx.guild is not None:
+        await _stats.record(ctx.author.id, {uid: roll})
+    if message is None or not (delay or roll.before_cut is not None):
+        return
+    try:
+        if roll.before_cut is not None:
+            await asyncio.sleep(2)
+            await message.edit(
+                view=build_penis_card(
+                    mention=user.mention,
+                    length=roll.before_cut,
+                    art="8========✂️" + "=" * (roll.before_cut - 8) + "D",
+                ),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            await asyncio.sleep(2)
+        else:
+            await asyncio.sleep(random.uniform(3, 5))
+        async with _locks.setdefault(("room", cid), asyncio.Lock()):
+            await message.edit(
+                view=_card(user, roll, cfg, note=note, attempts=attempts, final=True),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            if delay:
+                now = time.monotonic()
+                _prune(now)
+                _rooms.setdefault(cid, Room()).remember(
+                    uid, roll, message.id, now, cfg, _rng, natural=not player.effect
+                )
+    except discord.HTTPException:
+        logger.debug("Не удалось обновить карточку замера")
 
 
 async def measure_penis(ctx: commands.Context, target_user: discord.Member | None = None) -> None:
@@ -278,20 +417,4 @@ async def measure_penis(ctx: commands.Context, target_user: discord.Member | Non
             await safe_send_error(ctx, "Для общего замера нужен обычный войс.")
         return
 
-    roll = _roll(cfg, user.id)
-    delayed = bool(roll.nuance and random.random() < cfg.delayed_chance)
-    message = None
-    if roll.kind in {"forced", "missing"}:
-        await ctx.send(cfg.not_found_text)
-    else:
-        message = await ctx.send(view=_card(ctx, user, roll, cfg, hide=delayed))
-    if ctx.guild is not None:
-        await _stats.record(ctx.author.id, {user.id: roll})
-    if delayed and message is not None:
-        await asyncio.sleep(random.uniform(3, 5))
-        try:
-            await message.edit(
-                view=_card(ctx, user, roll, cfg), allowed_mentions=discord.AllowedMentions.none()
-            )
-        except discord.HTTPException:
-            logger.debug("Не удалось добавить отложенный нюанс")
+    await _single(ctx, user, cfg)

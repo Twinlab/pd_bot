@@ -9,7 +9,6 @@ from config.settings import PenisConfig, PenisLengthBucket
 from utils import penis_utils as game
 from utils.penis_stats import Roll
 from utils.penis_utils import (
-    _build_description,
     _color_for_length,
     _pick_length,
     build_penis_card,
@@ -22,6 +21,9 @@ from utils.ui.testing import accent_colours, joined_text
 def stats(monkeypatch):
     store = MagicMock(record=AsyncMock())
     monkeypatch.setattr(game, "_stats", store)
+    monkeypatch.setattr(game, "_rooms", {})
+    monkeypatch.setattr(game, "_players", {})
+    monkeypatch.setattr(game, "_rng", MagicMock(random=MagicMock(return_value=1.0)))
     monkeypatch.setattr(game, "_group_until", {})
     return store
 
@@ -40,6 +42,7 @@ def _settings_mock(
     оставалась детерминированной.
     """
     s = MagicMock()
+    s.fun.penis = PenisConfig()
     s.fun.penis.length_buckets = [
         PenisLengthBucket(min_length=length, max_length=length, weight=1.0)
     ]
@@ -112,37 +115,26 @@ class TestPickLength:
             assert 20 <= length <= 24
 
 
-class TestBuildDescription:
-    """Сборка описания эмбеда."""
+@pytest.mark.parametrize("note", [None, "", "нюанс"])
+def test_compact_result(note):
+    text = game._result("<@42>", "1 см", "8=D", note)
+    expected = "<@42>　**1 см**\n`8=D`"
+    assert text == (expected + "\nнюанс" if note else expected)
 
-    def test_self_without_nuance(self):
-        user = _make_user(42)
-        desc = _build_description(user=user, is_self=True, representation="8=D", nuance_text=None)
-        assert desc == "<@42>, твой пенис\n8=D"
 
-    def test_other_without_nuance(self):
-        user = _make_user(42)
-        desc = _build_description(user=user, is_self=False, representation="8=D", nuance_text=None)
-        assert desc == "Пенис <@42>\n8=D"
+def test_multiline_preserves_spaces():
+    assert game._result("<@1>", "8 см", " D\n ║\n 8") == ("<@1>　**8 см**\n```\n D\n ║\n 8\n```")
 
-    def test_self_with_nuance_appended_on_new_line(self):
-        user = _make_user(42)
-        desc = _build_description(
-            user=user, is_self=True, representation="8=D", nuance_text="нюанс"
-        )
-        assert desc == "<@42>, твой пенис\n8=D\nнюанс"
 
-    def test_other_with_nuance_appended_on_new_line(self):
-        user = _make_user(42)
-        desc = _build_description(
-            user=user, is_self=False, representation="8=D", nuance_text="нюанс"
-        )
-        assert desc == "Пенис <@42>\n8=D\nнюанс"
-
-    def test_empty_nuance_string_treated_as_no_nuance(self):
-        user = _make_user(42)
-        desc = _build_description(user=user, is_self=True, representation="8=D", nuance_text="")
-        assert desc == "<@42>, твой пенис\n8=D"
+def test_remaining_anomaly_weights():
+    with (
+        patch("utils.penis_utils.random.randrange", return_value=2),
+        patch("utils.penis_utils.random.choices", return_value=["vertical"]) as choices,
+    ):
+        assert game._roll(PenisConfig(), 42).kind == "vertical"
+    assert choices.call_args.args[0] == list(game._ANOMALIES)
+    assert "biblical" not in game._ANOMALIES
+    assert choices.call_args.kwargs["weights"] == [74, 10, 10, 5, 1]
 
 
 class TestMeasurePenisNotFound:
@@ -179,20 +171,19 @@ class TestBuildPenisCard:
     """CV2-карточка измерителя: акцент по длине и состав текста."""
 
     def test_accent_follows_length(self):
-        assert accent_colours(build_penis_card(description="x", length=20)) == [
+        assert accent_colours(build_penis_card(mention="<@1>", art="8D", length=20)) == [
             discord.Color.green()
         ]
-        assert accent_colours(build_penis_card(description="x", length=12)) == [
+        assert accent_colours(build_penis_card(mention="<@1>", art="8D", length=12)) == [
             discord.Color.gold()
         ]
-        assert accent_colours(build_penis_card(description="x", length=3)) == [discord.Color.red()]
+        assert accent_colours(build_penis_card(mention="<@1>", art="8D", length=3)) == [
+            discord.Color.red()
+        ]
 
-    def test_card_contains_title_and_length(self):
-        view = build_penis_card(description="<@1>, твой пенис\n8=D", length=7)
-        text = joined_text(view)
-        assert "Измеритель пениса" in text
-        assert "твой пенис" in text
-        assert "Длина: 7 см" in text
+    def test_card_has_no_redundant_headers(self):
+        view = build_penis_card(mention="<@1>", art="8=======D", length=7)
+        assert joined_text(view) == "<@1>　**7 см**\n`8=======D`"
 
 
 class TestMeasurePenisNormal:
@@ -209,8 +200,7 @@ class TestMeasurePenisNormal:
         view = ctx.send.await_args.kwargs["view"]
         assert isinstance(view, discord.ui.LayoutView)
         text = joined_text(view)
-        assert "Измеритель пениса" in text
-        assert "твой пенис" in text
+        assert text.startswith("<@1>　**5 см**")
         assert "8=====D" in text  # min=max=5
 
     @pytest.mark.asyncio
@@ -222,7 +212,7 @@ class TestMeasurePenisNormal:
             await measure_penis(ctx, target)
 
         view = ctx.send.await_args.kwargs["view"]
-        assert "Пенис <@2>" in joined_text(view)
+        assert joined_text(view) == "<@2>　**5 см**\n`8=====D`"
 
     @pytest.mark.asyncio
     async def test_length_present_in_card(self):
@@ -231,7 +221,7 @@ class TestMeasurePenisNormal:
         with patch("config.settings.get_settings", return_value=settings):
             await measure_penis(ctx, None)
         view = ctx.send.await_args.kwargs["view"]
-        assert "Длина: 7 см" in joined_text(view)
+        assert "**7 см**" in joined_text(view)
 
 
 class TestMeasurePenisNuance:
@@ -317,7 +307,7 @@ def test_forced_missing_never_rolls():
 @pytest.mark.parametrize("kind", list(game._ANOMALIES))
 def test_special_cards(kind):
     ctx = _make_ctx()
-    card = game._card(ctx, ctx.author, Roll(None, kind), PenisConfig())
+    card = game._card(ctx.author, Roll(None, kind), PenisConfig())
     assert game._ANOMALIES[kind][1] in joined_text(card)
     assert card.content_length() < 500
 
@@ -464,6 +454,9 @@ async def test_group_send_error_does_not_burn_cooldown(stats):
 def test_group_nuance_excluded_from_medal_not_average():
     cfg = PenisConfig()
     view = game._group_cards("test", {1: Roll(30, nuance="back"), 2: Roll(2)}, cfg)[0]
+    assert joined_text(view).startswith("🔊 **test** · 2 чел.")
+    assert "🥇 <@2>　**2 см**\n`8==D`" in joined_text(view)
+    assert "Измеритель пениса" not in joined_text(view) and "```" not in joined_text(view)
     assert "🥇 <@2>" in joined_text(view) and "Средний: 16 см" in joined_text(view)
     large = game._group_cards("test", {i: Roll(30, nuance="cheek") for i in range(200)}, cfg)
     assert len(large) > 1 and all(v.content_length() <= 4000 for v in large)

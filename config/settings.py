@@ -286,6 +286,13 @@ class PenisConfig(BaseModel):
     cheek_text: str = "...но есть нюанс, это у тебя за щекой"
     delayed_chance: float = Field(default=0.20, ge=0, le=1)
     group_cooldown: int = Field(default=30, ge=0)
+    dry_chance: float = Field(default=0.04, ge=0, le=0.08)
+    vanish_chance: float = Field(default=0.001, ge=0, le=1)
+    curse_chance: float = Field(default=0.005, ge=0, le=1)
+    cut_chance: float = Field(default=0.0005, ge=0, le=1)
+    infection_chance: float = Field(default=0.10, ge=0, le=1)
+    return_chance: float = Field(default=0.15, ge=0, le=1)
+    collective_chance: float = Field(default=0.01, ge=0, le=1)
     mutation_percent: int = Field(default=7, ge=0, le=100)
     missing_percent: int = Field(default=2, ge=0, le=100)
     anomaly_percent: int = Field(default=1, ge=0, le=100)

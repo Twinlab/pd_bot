@@ -142,6 +142,13 @@ fun:
     missing_percent: 2
     anomaly_percent: 1
     group_cooldown: 30
+    dry_chance: 0.04  # На четвёртом замере себя за минуту, далее +1 п. п. до 8%
+    vanish_chance: 0.001
+    curse_chance: 0.005
+    cut_chance: 0.0005
+    infection_chance: 0.10
+    return_chance: 0.15
+    collective_chance: 0.01
     nuance_chance: 0.10
     cheek_text: "...но есть нюанс, это у тебя за щекой"
     delayed_chance: 0.20
