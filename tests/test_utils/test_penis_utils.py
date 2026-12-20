@@ -14,7 +14,7 @@ from utils.penis_utils import (
     build_penis_card,
     measure_penis,
 )
-from utils.ui.testing import accent_colours, joined_text
+from utils.ui.testing import joined_text
 
 
 @pytest.fixture(autouse=True)
@@ -168,26 +168,23 @@ class TestMeasurePenisNotFound:
 
 
 class TestBuildPenisCard:
-    """CV2-карточка измерителя: акцент по длине и состав текста."""
+    @pytest.mark.parametrize(
+        ("length", "color"),
+        [(20, discord.Color.green()), (12, discord.Color.gold()), (3, discord.Color.red())],
+    )
+    def test_accent_follows_length(self, length, color):
+        assert build_penis_card(mention="<@1>", art="8D", length=length).color == color
 
-    def test_accent_follows_length(self):
-        assert accent_colours(build_penis_card(mention="<@1>", art="8D", length=20)) == [
-            discord.Color.green()
-        ]
-        assert accent_colours(build_penis_card(mention="<@1>", art="8D", length=12)) == [
-            discord.Color.gold()
-        ]
-        assert accent_colours(build_penis_card(mention="<@1>", art="8D", length=3)) == [
-            discord.Color.red()
-        ]
-
-    def test_card_has_no_redundant_headers(self):
-        view = build_penis_card(mention="<@1>", art="8=======D", length=7)
-        assert joined_text(view) == "<@1>　**7 см**\n8=======D"
+    def test_classic_embed(self):
+        card = build_penis_card(mention="<@1>", art="8=======D", length=7)
+        assert isinstance(card, discord.Embed)
+        assert card.title == "Измеритель пениса"
+        assert card.description == "<@1>, твой пенис\n8=======D"
+        assert card.to_dict()["fields"] == [{"name": "Длина", "value": "7 см", "inline": True}]
 
 
 class TestMeasurePenisNormal:
-    """Обычное поведение измерения с CV2-карточкой."""
+    """Обычное поведение измерения с эмбедом."""
 
     @pytest.mark.asyncio
     async def test_self_measurement_sends_card(self):
@@ -197,11 +194,9 @@ class TestMeasurePenisNormal:
             await measure_penis(ctx, None)
 
         ctx.send.assert_awaited_once()
-        view = ctx.send.await_args.kwargs["view"]
-        assert isinstance(view, discord.ui.LayoutView)
-        text = joined_text(view)
-        assert text.startswith("<@1>　**5 см**")
-        assert "8=====D" in text  # min=max=5
+        assert "view" not in ctx.send.await_args.kwargs
+        embed = ctx.send.await_args.kwargs["embed"]
+        assert embed.description == "<@1>, твой пенис\n8=====D"
 
     @pytest.mark.asyncio
     async def test_other_measurement_sends_card_with_target(self):
@@ -211,8 +206,8 @@ class TestMeasurePenisNormal:
         with patch("config.settings.get_settings", return_value=settings):
             await measure_penis(ctx, target)
 
-        view = ctx.send.await_args.kwargs["view"]
-        assert joined_text(view) == "<@2>　**5 см**\n8=====D"
+        embed = ctx.send.await_args.kwargs["embed"]
+        assert embed.description == "Пенис <@2>\n8=====D"
 
     @pytest.mark.asyncio
     async def test_length_present_in_card(self):
@@ -220,8 +215,8 @@ class TestMeasurePenisNormal:
         settings = _settings_mock(length=7)
         with patch("config.settings.get_settings", return_value=settings):
             await measure_penis(ctx, None)
-        view = ctx.send.await_args.kwargs["view"]
-        assert "**7 см**" in joined_text(view)
+        embed = ctx.send.await_args.kwargs["embed"]
+        assert embed.fields[0].value == "7 см"
 
 
 class TestMeasurePenisNuance:
@@ -236,8 +231,8 @@ class TestMeasurePenisNuance:
             patch("utils.penis_utils.random.random", return_value=0.5),  # > 0.10
         ):
             await measure_penis(ctx, None)
-        view = ctx.send.await_args.kwargs["view"]
-        assert "нюанс" not in joined_text(view)
+        embed = ctx.send.await_args.kwargs["embed"]
+        assert "нюанс" not in embed.description
 
     @pytest.mark.asyncio
     async def test_nuance_appended_when_random_below_chance(self):
@@ -248,8 +243,8 @@ class TestMeasurePenisNuance:
             patch("utils.penis_utils.random.random", return_value=0.05),  # < 0.10
         ):
             await measure_penis(ctx, None)
-        view = ctx.send.await_args.kwargs["view"]
-        assert "это у тебя в жопе" in joined_text(view)
+        embed = ctx.send.await_args.kwargs["embed"]
+        assert "это у тебя в жопе" in embed.description
 
     @pytest.mark.asyncio
     async def test_nuance_chance_zero_never_triggers(self):
@@ -260,8 +255,8 @@ class TestMeasurePenisNuance:
             patch("utils.penis_utils.random.random", return_value=0.0),  # >= 0.0 → не сработает
         ):
             await measure_penis(ctx, None)
-        view = ctx.send.await_args.kwargs["view"]
-        assert "нюанс" not in joined_text(view)
+        embed = ctx.send.await_args.kwargs["embed"]
+        assert "нюанс" not in embed.description
 
     @pytest.mark.asyncio
     async def test_not_found_takes_priority_over_nuance(self):
@@ -308,9 +303,9 @@ def test_forced_missing_never_rolls():
 def test_special_cards(kind):
     ctx = _make_ctx()
     card = game._card(ctx.author, Roll(None, kind), PenisConfig())
-    assert game._ANOMALIES[kind][1] in joined_text(card)
-    assert "`" not in joined_text(card)
-    assert card.content_length() < 500
+    assert card.fields[0].value == game._ANOMALIES[kind][1]
+    assert "`" not in card.description
+    assert len(card) < 500
 
 
 @pytest.mark.parametrize("n", [0, 3, 4, 7, 8, 30])
@@ -336,8 +331,8 @@ async def test_late_nuance_edits_only_one_card(stats):
     ):
         await measure_penis(c)
     assert 3 <= delay.await_args.args[0] <= 5
-    assert "нюанс" not in joined_text(c.send.await_args.kwargs["view"])
-    assert "за щекой" in joined_text(c.send.return_value.edit.await_args.kwargs["view"])
+    assert "нюанс" not in c.send.await_args.kwargs["embed"].description
+    assert "за щекой" in c.send.return_value.edit.await_args.kwargs["embed"].description
     assert c.send.await_count == stats.record.await_count == 1
 
 
@@ -397,8 +392,10 @@ async def test_bot_ping_is_bounded(stats):
     for ping, expected in [(0.047, "4,7 см"), (13.234, "1323,4 см")]:
         c.bot.latency = ping
         await measure_penis(c, c.bot.user)
-        card = c.send.await_args.kwargs["view"]
-        assert expected in joined_text(card) and card.content_length() < 180
+        card = c.send.await_args.kwargs["embed"]
+        assert card.fields[0].value == expected and len(card) < 180
+        assert card.footer.text == f"Пинг: {round(ping * 1000)} мс"
+        assert card.description.startswith("Пенис <@20>")
     stats.record.assert_awaited_with(1, {})
 
 

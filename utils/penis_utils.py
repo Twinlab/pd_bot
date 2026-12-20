@@ -45,16 +45,30 @@ def _result(mention: str, label: str, art: str, note: str | None = None) -> str:
 
 
 def build_penis_card(
-    *, mention: str, art: str, length: int | None, label: str | None = None, note: str | None = None
-) -> discord.ui.LayoutView:
-    """Собирает компактную карточку с размером рядом с именем."""
-    container: discord.ui.Container = discord.ui.Container(
-        accent_colour=_color_for_length(length) if length is not None else discord.Color.gold()
+    *,
+    mention: str,
+    art: str,
+    length: int | None,
+    is_self: bool = True,
+    label: str | None = None,
+    note: str | None = None,
+    footer: str | None = None,
+) -> discord.Embed:
+    """Собирает классический эмбед с отдельным полем длины."""
+    intro = f"{mention}, твой пенис" if is_self else f"Пенис {mention}"
+    drawing = art.replace(" ", "\u2007")
+    description = f"{intro}\n{drawing}"
+    if note:
+        description += f"\n{note}"
+    embed = discord.Embed(
+        title="Измеритель пениса",
+        description=description,
+        color=_color_for_length(length) if length is not None else discord.Color.gold(),
     )
-    container.add_item(discord.ui.TextDisplay(_result(mention, label or f"{length} см", art, note)))
-    view = discord.ui.LayoutView(timeout=None)
-    view.add_item(container)
-    return view
+    embed.add_field(name="Длина", value=label or f"{length} см", inline=True)
+    if footer:
+        embed.set_footer(text=footer)
+    return embed
 
 
 _stats = PenisStats()
@@ -147,11 +161,12 @@ def _card(
     roll: Roll,
     cfg: PenisConfig,
     *,
+    is_self: bool = True,
     hide: bool = False,
     note: str | None = None,
     attempts: int = 0,
     final: bool = False,
-) -> discord.ui.LayoutView:
+) -> discord.Embed:
     if roll.before_cut is not None:
         if final:
             art, label = "8========", "8 см"
@@ -164,11 +179,14 @@ def _card(
         label = f"{roll.length} см"
     if not note and roll.nuance and not hide:
         note = cfg.cheek_text if roll.nuance == "cheek" else cfg.nuance_text
-    if attempts >= 5:
-        counter = f"-# попытка №{attempts}"
-        note = f"{note}\n{counter}" if note else counter
     return build_penis_card(
-        mention=user.mention, art=art, length=roll.length, label=label, note=note
+        mention=user.mention,
+        art=art,
+        length=roll.length,
+        is_self=is_self,
+        label=label,
+        note=note,
+        footer=f"попытка №{attempts}" if attempts >= 5 else None,
     )
 
 
@@ -181,10 +199,10 @@ async def _ping(ctx: commands.Context, user: discord.abc.User) -> None:
     n = round(ms / 10)
     art = _shape(n, "normal") if n <= 30 else "8" + "=" * 30 + "…D"
     label = f"{ms / 10:.1f}".replace(".", ",") + " см"
-    view = build_penis_card(
-        mention=user.mention, art=art, length=n, label=label, note=f"-# Пинг: {ms} мс"
+    embed = build_penis_card(
+        mention=user.mention, art=art, length=n, is_self=False, label=label, footer=f"Пинг: {ms} мс"
     )
-    await ctx.send(view=view, allowed_mentions=discord.AllowedMentions.none())
+    await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
     if ctx.guild is not None:
         await _stats.record(ctx.author.id, {})
 
@@ -304,7 +322,7 @@ async def _linked_note(
         label = "ты знаешь у кого он за щекой"
     else:
         label = "ты знаешь в чьей он жопе"
-    return f"-# [{label}]({original.jump_url})", "retrieved" if uid == source.uid else "linked"
+    return f"[{label}]({original.jump_url})", "retrieved" if uid == source.uid else "linked"
 
 
 def _event_note(roll: Roll, author: int) -> str | None:
@@ -316,7 +334,7 @@ def _event_note(roll: Roll, author: int) -> str | None:
         where = "за щекой" if roll.nuance == "cheek" else "в жопе"
         return f"...но есть нюанс, это у <@{author}> {where}"
     if roll.kind == "regrown":
-        return "-# отрос"
+        return "отрос"
     return None
 
 
@@ -360,8 +378,8 @@ async def _single(ctx: commands.Context, user: discord.abc.User, cfg: PenisConfi
                 f"{user.mention}, {phrase}", allowed_mentions=discord.AllowedMentions.none()
             )
         else:
-            view = _card(user, roll, cfg, hide=delay, note=note, attempts=attempts)
-            message = await ctx.send(view=view, allowed_mentions=discord.AllowedMentions.none())
+            embed = _card(user, roll, cfg, is_self=own, hide=delay, note=note, attempts=attempts)
+            message = await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
         if own and roll.kind != "forced":
             _players[uid] = player
         if roll.nuance and note is None and not delay and message is not None:
@@ -377,8 +395,9 @@ async def _single(ctx: commands.Context, user: discord.abc.User, cfg: PenisConfi
         if roll.before_cut is not None:
             await asyncio.sleep(2)
             await message.edit(
-                view=build_penis_card(
+                embed=build_penis_card(
                     mention=user.mention,
+                    is_self=own,
                     length=roll.before_cut,
                     art="8========✂️" + "=" * (roll.before_cut - 8) + "D",
                 ),
@@ -389,7 +408,7 @@ async def _single(ctx: commands.Context, user: discord.abc.User, cfg: PenisConfi
             await asyncio.sleep(random.uniform(3, 5))
         async with _locks.setdefault(("room", cid), asyncio.Lock()):
             await message.edit(
-                view=_card(user, roll, cfg, note=note, attempts=attempts, final=True),
+                embed=_card(user, roll, cfg, is_self=own, note=note, attempts=attempts, final=True),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             if delay:

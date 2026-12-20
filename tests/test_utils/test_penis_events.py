@@ -11,7 +11,6 @@ from config.settings import PenisConfig
 from utils import penis_utils as game
 from utils.penis_events import CURSES, Chain, Player, Room, Source
 from utils.penis_stats import Roll
-from utils.ui.testing import joined_text
 
 
 @pytest.fixture
@@ -52,7 +51,10 @@ def ctx(uid, channel=10):
 
 def output(c):
     call = c.send.await_args
-    return call.args[0] if call.args else joined_text(call.kwargs["view"])
+    if call.args:
+        return call.args[0]
+    embed = call.kwargs["embed"]
+    return "\n".join([embed.description, embed.fields[0].value, embed.footer.text or ""])
 
 
 @pytest.mark.parametrize(
@@ -185,8 +187,8 @@ async def test_cut_edits_and_limits_only_owner(cfg):
         await game.measure_penis(c)
         assert "17 см" in output(c)
         edits = c.send.return_value.edit.await_args_list
-        assert "✂️" in joined_text(edits[0].kwargs["view"])
-        assert "8 см" in joined_text(edits[1].kwargs["view"])
+        assert "✂️" in edits[0].kwargs["embed"].description
+        assert edits[1].kwargs["embed"].fields[0].value == "8 см"
         await game.measure_penis(c)
         assert "8 см" in output(c)
         assert game._stats.record.await_count == 2
