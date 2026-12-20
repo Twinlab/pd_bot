@@ -38,7 +38,8 @@ def _pick_length(buckets: list[PenisLengthBucket]) -> int:
 
 
 def _result(mention: str, label: str, art: str, note: str | None = None) -> str:
-    drawing = f"```\n{art}\n```" if "\n" in art else f"`{art}`"
+    # Цифровые пробелы сохраняют отступы рисунка без блока кода.
+    drawing = art.replace(" ", "\u2007")
     text = f"{mention}　**{label}**\n{drawing}"
     return f"{text}\n{note}" if note else text
 

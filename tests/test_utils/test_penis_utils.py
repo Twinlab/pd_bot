@@ -118,12 +118,12 @@ class TestPickLength:
 @pytest.mark.parametrize("note", [None, "", "нюанс"])
 def test_compact_result(note):
     text = game._result("<@42>", "1 см", "8=D", note)
-    expected = "<@42>　**1 см**\n`8=D`"
+    expected = "<@42>　**1 см**\n8=D"
     assert text == (expected + "\nнюанс" if note else expected)
 
 
 def test_multiline_preserves_spaces():
-    assert game._result("<@1>", "8 см", " D\n ║\n 8") == ("<@1>　**8 см**\n```\n D\n ║\n 8\n```")
+    assert game._result("<@1>", "8 см", " D\n ║\n 8") == "<@1>　**8 см**\n\u2007D\n\u2007║\n\u20078"
 
 
 def test_remaining_anomaly_weights():
@@ -183,7 +183,7 @@ class TestBuildPenisCard:
 
     def test_card_has_no_redundant_headers(self):
         view = build_penis_card(mention="<@1>", art="8=======D", length=7)
-        assert joined_text(view) == "<@1>　**7 см**\n`8=======D`"
+        assert joined_text(view) == "<@1>　**7 см**\n8=======D"
 
 
 class TestMeasurePenisNormal:
@@ -212,7 +212,7 @@ class TestMeasurePenisNormal:
             await measure_penis(ctx, target)
 
         view = ctx.send.await_args.kwargs["view"]
-        assert joined_text(view) == "<@2>　**5 см**\n`8=====D`"
+        assert joined_text(view) == "<@2>　**5 см**\n8=====D"
 
     @pytest.mark.asyncio
     async def test_length_present_in_card(self):
@@ -309,6 +309,7 @@ def test_special_cards(kind):
     ctx = _make_ctx()
     card = game._card(ctx.author, Roll(None, kind), PenisConfig())
     assert game._ANOMALIES[kind][1] in joined_text(card)
+    assert "`" not in joined_text(card)
     assert card.content_length() < 500
 
 
@@ -455,8 +456,8 @@ def test_group_nuance_excluded_from_medal_not_average():
     cfg = PenisConfig()
     view = game._group_cards("test", {1: Roll(30, nuance="back"), 2: Roll(2)}, cfg)[0]
     assert joined_text(view).startswith("🔊 **test** · 2 чел.")
-    assert "🥇 <@2>　**2 см**\n`8==D`" in joined_text(view)
-    assert "Измеритель пениса" not in joined_text(view) and "```" not in joined_text(view)
+    assert "🥇 <@2>　**2 см**\n8==D" in joined_text(view)
+    assert "Измеритель пениса" not in joined_text(view) and "`" not in joined_text(view)
     assert "🥇 <@2>" in joined_text(view) and "Средний: 16 см" in joined_text(view)
     large = game._group_cards("test", {i: Roll(30, nuance="cheek") for i in range(200)}, cfg)
     assert len(large) > 1 and all(v.content_length() <= 4000 for v in large)
