@@ -14,7 +14,7 @@ import discord
 from utils.wrapped.delivery import PreparedWrapped, WrappedPeriod
 
 ROOT = Path("data/replay/2026")
-PERSONAL = "https://pdroom.ru/wrapped/2026"
+PERSONAL = "https://pdroom.ru/summary/2026"
 SERVER = PERSONAL + "/server"
 STATUS = "https://pdroom.ru/api/v1/replay/2026"
 
