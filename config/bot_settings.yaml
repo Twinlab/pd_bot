@@ -224,6 +224,7 @@ user_stats:
     personal_month: 12        # Личные итоги выходят вместе с серверными
     personal_day: 31
     personal_enabled: true
+    replay_2026: true  # Только выпуск 2026 года, 30 декабря в 20:00 МСК
 
 dota:
   match_view_timeout: 180

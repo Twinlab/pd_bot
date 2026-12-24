@@ -45,6 +45,7 @@ from utils.wrapped.delivery import (
     WrappedPeriod,
 )
 from utils.wrapped.render import render_personal_card, render_server_card
+from utils.wrapped.replay import released_replay
 from utils.wrapped.voice import count_humans, member_is_active
 from utils.wrapped_data_manager import MonthlySnapshot, WrappedDataManager
 
@@ -374,7 +375,7 @@ class UserStatsTracker(commands.Cog):
         guild = self.bot.guilds[0] if self.bot.guilds else None
         return guild if guild and not guild.unavailable else None
 
-    @tasks.loop(minutes=5)
+    @tasks.loop(seconds=30)
     async def wrapped_scheduler(self) -> None:
         """Продолжает доставку наступивших после активации периодов независимо друг от друга."""
         try:
@@ -531,6 +532,10 @@ class UserStatsTracker(commands.Cog):
     async def _post_server_wrapped(
         self, scope: WrappedScope, year: int, month: int | None
     ) -> DeliveryResult:
+        replay = None
+        if scope == "yearly" and year == 2026 and get_settings().user_stats.schedule.replay_2026:
+            replay = await released_replay()
+
         async def destination() -> discord.TextChannel:
             channel = self._report_channel()
             if channel is None:
@@ -538,6 +543,8 @@ class UserStatsTracker(commands.Cog):
             return channel
 
         async def prepare() -> PreparedWrapped:
+            if replay is not None:
+                return replay.prepare()
             summary = await self._server_summary(scope, year, month)
             png = await self._render_summary(summary)
             view = discord.ui.View()
@@ -571,10 +578,13 @@ class UserStatsTracker(commands.Cog):
             raise RuntimeError("Discord ещё не предоставил пользователя бота")
         cfg = get_settings().user_stats
 
+        replay = await released_replay() if year == 2026 and cfg.schedule.replay_2026 else None
         snapshot: MonthlySnapshot | None = None
 
         async def discover() -> list[int]:
             nonlocal snapshot
+            if replay is not None:
+                return sorted(replay.direct)
             snapshot = await WrappedDataManager().get_year(year)
             return [
                 uid
@@ -585,6 +595,9 @@ class UserStatsTracker(commands.Cog):
         active_ids = await self.wrapped_delivery.personal_recipients(year, discover)
         if not active_ids or self._delivery_guild() is not guild:
             return
+
+        if replay is not None and set(active_ids) != set(replay.direct):
+            raise RuntimeError("Адресаты Replay расходятся с журналом доставки")
 
         # При возобновлении уже доставленные карточки тоже участвуют в расчёте редкости.
         member_ids = {
@@ -615,6 +628,8 @@ class UserStatsTracker(commands.Cog):
                     nonlocal cards
                     if member is None or member.bot or uid not in member_ids:
                         raise RecipientUnavailable()
+                    if replay is not None:
+                        return replay.prepare(uid)
                     if cards is None:
                         cards = await build_personal_cards(
                             year=year,

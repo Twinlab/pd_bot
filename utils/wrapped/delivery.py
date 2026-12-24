@@ -148,7 +148,12 @@ class _Journal(BaseModel):
 class PreparedWrapped:
     """Подготовленная карточка; создание вложения отложено до попытки отправки."""
 
-    def __init__(self, png: bytes, content: str, view: discord.ui.View | None = None) -> None:
+    def __init__(
+        self,
+        png: bytes,
+        content: str | None,
+        view: discord.ui.View | discord.ui.LayoutView | None = None,
+    ) -> None:
         """Сохраняет существующее оформление сообщения без изменения рендера."""
         self.png = png
         self.content = content
@@ -177,7 +182,12 @@ def scheduled_periods(
             if kind == "personal" and not schedule.personal_enabled:
                 continue
             try:
-                slot = datetime(year, month, day, schedule.hour, schedule.minute, tzinfo=MOSCOW_TZ)
+                if schedule.replay_2026 and year == 2026:
+                    slot = datetime(2026, 12, 30, 20, tzinfo=MOSCOW_TZ)
+                else:
+                    slot = datetime(
+                        year, month, day, schedule.hour, schedule.minute, tzinfo=MOSCOW_TZ
+                    )
             except ValueError:
                 logger.error(
                     "Некорректная дата расписания Wrapped: %s %s-%s-%s", kind, year, month, day

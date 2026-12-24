@@ -424,6 +424,7 @@ class WrappedScheduleConfig(BaseModel):
     personal_month: int = 12
     personal_day: int = 31
     personal_enabled: bool = True
+    replay_2026: bool = False
 
 
 class UserStatsConfig(BaseModel):

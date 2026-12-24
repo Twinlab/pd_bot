@@ -177,7 +177,7 @@ async def test_personal_resume_sends_only_unfinished_recipient(
         games={},
         active_months={1: 6, 3: 6},
     )
-    cfg = SimpleNamespace(data_since=None, dm_send_delay=0)
+    cfg = SimpleNamespace(data_since=None, dm_send_delay=0, schedule=SimpleNamespace(replay_2026=False))
     current = datetime(2026, 12, 31, 9, 2, tzinfo=UTC)
     with (
         patch("utils.wrapped.delivery.datetime", wraps=datetime) as clock,
@@ -457,8 +457,8 @@ async def test_wrapped_post_uses_one_summary_and_link_button(
     )
     tracker._server_summary = AsyncMock(return_value=summary)
     tracker._render_summary = AsyncMock(return_value=b"png")
-    assert await tracker._post_server_wrapped(scope, 2026, month) == DeliveryResult.SENT
-    tracker._server_summary.assert_awaited_once_with(scope, 2026, month)
+    assert await tracker._post_server_wrapped(scope, 2025, month) == DeliveryResult.SENT
+    tracker._server_summary.assert_awaited_once_with(scope, 2025, month)
     tracker._render_summary.assert_awaited_once_with(summary)
     sent = channel.send.await_args.kwargs
     assert sent["content"] == caption

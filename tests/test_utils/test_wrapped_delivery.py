@@ -88,11 +88,11 @@ def test_schedule_respects_activation_and_moscow_boundary():
     assert scheduled_periods(schedule, slot, slot + timedelta(days=1)) == []
 
 
-def test_yearly_and_personal_share_the_december_31_moscow_slot():
+def test_replay_2026_uses_december_30_evening_without_changing_monthly_slot():
     schedule = get_settings().user_stats.schedule
-    assert schedule == WrappedScheduleConfig()
+    assert schedule == WrappedScheduleConfig(replay_2026=True)
     activation = datetime(2026, 12, 24, tzinfo=UTC)
-    slot = datetime(2026, 12, 31, 9, 2, tzinfo=UTC)
+    slot = datetime(2026, 12, 30, 17, 0, tzinfo=UTC)
     january = datetime(2027, 1, 1, 9, 2, tzinfo=UTC)
     yearly = WrappedPeriod(kind="yearly", year=2026)
     personal = WrappedPeriod(kind="personal", year=2026)
