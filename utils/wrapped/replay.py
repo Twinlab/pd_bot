@@ -100,7 +100,7 @@ def _read(root: Path) -> Replay:
 
 async def released_replay() -> Replay:
     """Не расходует попытки доставки до готовности того же выпуска на сайте."""
-    if datetime.now(UTC) < datetime(2026, 12, 30, 17, tzinfo=UTC):
+    if datetime.now(UTC) < datetime(2026, 12, 30, 12, tzinfo=UTC):
         raise RuntimeError("Время публикации Replay ещё не наступило")
     replay = await asyncio.to_thread(_read, ROOT)
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as client:

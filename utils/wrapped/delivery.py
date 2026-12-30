@@ -183,7 +183,7 @@ def scheduled_periods(
                 continue
             try:
                 if schedule.replay_2026 and year == 2026:
-                    slot = datetime(2026, 12, 30, 20, tzinfo=MOSCOW_TZ)
+                    slot = datetime(2026, 12, 30, 15, tzinfo=MOSCOW_TZ)
                 else:
                     slot = datetime(
                         year, month, day, schedule.hour, schedule.minute, tzinfo=MOSCOW_TZ

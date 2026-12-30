@@ -68,11 +68,11 @@ async def test_release_gate(package):
         patch.object(replay, "datetime", wraps=datetime) as clock,
         patch.object(replay.aiohttp, "ClientSession") as session,
     ):
-        clock.now.return_value = datetime(2026, 12, 30, 16, 59, 59, tzinfo=UTC)
+        clock.now.return_value = datetime(2026, 12, 30, 11, 59, 59, tzinfo=UTC)
         with pytest.raises(RuntimeError):
             await replay.released_replay()
         session.assert_not_called()
-        clock.now.return_value = datetime(2026, 12, 30, 17, tzinfo=UTC)
+        clock.now.return_value = datetime(2026, 12, 30, 12, tzinfo=UTC)
         client = MagicMock()
         session.return_value.__aenter__.return_value = client
         response = client.get.return_value.__aenter__.return_value
